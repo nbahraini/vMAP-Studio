@@ -1,0 +1,4 @@
+# vMAP-Studio runtime dependencies (mirrors pyproject.toml).
+# The run.sh / run.bat launchers install these into a local .venv and keep
+# them there between runs.
+PySide6>=6.6
