@@ -26,20 +26,25 @@ GRADIENT_LOW = (213, 232, 212)    # #d5e8d4
 GRADIENT_HIGH = (248, 206, 204)   # #f8cecc
 
 
-def load_dataset(path: str | Path) -> dict[str, Any]:
-    """Load a CSV or JSON file as a dataset dict (stored on the document)."""
+def load_dataset(path: str | Path, table: str = "") -> dict[str, Any]:
+    """Load a CSV, JSON, XLSX or SQLite file as a dataset dict."""
     path = Path(path)
-    if path.suffix.lower() == ".csv":
+    suffix = path.suffix.lower()
+    if suffix == ".csv":
         with path.open(newline="", encoding="utf-8-sig") as handle:
             rows = [{k: (v if v is not None else "") for k, v in row.items() if k is not None}
                     for row in csv.DictReader(handle)]
-    elif path.suffix.lower() == ".json":
+    elif suffix == ".json":
         raw = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(raw, list) or not all(isinstance(r, dict) for r in raw):
             raise ValueError("JSON data must be a list of row objects.")
         rows = [{str(k): ("" if v is None else str(v)) for k, v in row.items()} for row in raw]
+    elif suffix == ".xlsx":
+        rows = _load_xlsx(path)
+    elif suffix in (".db", ".sqlite", ".sqlite3"):
+        rows = _load_sqlite(path, table)
     else:
-        raise ValueError("Data files must be .csv or .json.")
+        raise ValueError("Data files must be .csv, .json, .xlsx or SQLite (.db/.sqlite).")
     columns: list[str] = []
     for row in rows:
         for key in row:
@@ -47,7 +52,85 @@ def load_dataset(path: str | Path) -> dict[str, Any]:
                 columns.append(key)
     if not rows or not columns:
         raise ValueError("The data file has no rows.")
-    return {"name": path.stem, "source_path": str(path), "columns": columns, "rows": rows}
+    dataset = {"name": path.stem, "source_path": str(path), "columns": columns, "rows": rows}
+    if table:
+        dataset["table"] = table
+    return dataset
+
+
+def _load_xlsx(path: Path) -> list[dict[str, str]]:
+    """Minimal XLSX reader (stdlib only): first worksheet, first row = header."""
+    import re as _re
+    import zipfile
+    import xml.etree.ElementTree as ET
+    NSM = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+    try:
+        package = zipfile.ZipFile(path)
+    except (OSError, zipfile.BadZipFile) as exc:
+        raise ValueError(f"not a readable XLSX package: {exc}") from exc
+    shared: list[str] = []
+    if "xl/sharedStrings.xml" in package.namelist():
+        root = ET.fromstring(package.read("xl/sharedStrings.xml"))
+        for si in root.findall(f"{NSM}si"):
+            shared.append("".join(t.text or "" for t in si.iter(f"{NSM}t")))
+    sheet_name = next((n for n in package.namelist()
+                       if n.startswith("xl/worksheets/sheet")), None)
+    if sheet_name is None:
+        raise ValueError("The XLSX file has no worksheet.")
+    root = ET.fromstring(package.read(sheet_name))
+    grid: list[list[str]] = []
+    for row_el in root.iter(f"{NSM}row"):
+        cells: dict[int, str] = {}
+        for cell in row_el.findall(f"{NSM}c"):
+            ref = cell.get("r", "A1")
+            col = 0
+            for ch in _re.match(r"[A-Z]+", ref).group(0):
+                col = col * 26 + (ord(ch) - 64)
+            value_el = cell.find(f"{NSM}v")
+            inline = cell.find(f"{NSM}is")
+            if cell.get("t") == "s" and value_el is not None:
+                value = shared[int(value_el.text)] if value_el.text else ""
+            elif inline is not None:
+                value = "".join(t.text or "" for t in inline.iter(f"{NSM}t"))
+            else:
+                value = value_el.text if value_el is not None and value_el.text else ""
+            cells[col - 1] = value
+        if cells:
+            grid.append([cells.get(i, "") for i in range(max(cells) + 1)])
+    if len(grid) < 2:
+        raise ValueError("The XLSX sheet has no data rows.")
+    header = [h or f"col{i + 1}" for i, h in enumerate(grid[0])]
+    return [{header[i]: (row[i] if i < len(row) else "") for i in range(len(header))}
+            for row in grid[1:] if any(row)]
+
+
+def sqlite_tables(path: str | Path) -> list[str]:
+    import sqlite3
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        return [r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' "
+            "AND name NOT LIKE 'sqlite_%' ORDER BY name")]
+    finally:
+        conn.close()
+
+
+def _load_sqlite(path: Path, table: str = "") -> list[dict[str, str]]:
+    import sqlite3
+    tables = sqlite_tables(path)
+    if not tables:
+        raise ValueError("The SQLite database has no tables.")
+    chosen = table or tables[0]
+    if chosen not in tables:
+        raise ValueError(f"Table '{chosen}' not found (tables: {', '.join(tables)}).")
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        cursor = conn.execute(f'SELECT * FROM "{chosen}"')
+        columns = [d[0] for d in cursor.description]
+        return [{columns[i]: ("" if v is None else str(v)) for i, v in enumerate(row)}
+                for row in cursor.fetchall()]
+    finally:
+        conn.close()
 
 
 def get_dataset(document: DiagramDocument, name: str) -> dict[str, Any] | None:
@@ -118,7 +201,7 @@ def refresh_datasets(document: DiagramDocument) -> list[str]:
                           f"({source}); stored rows kept.")
             continue
         try:
-            fresh = load_dataset(source)
+            fresh = load_dataset(source, dataset.get("table", ""))
         except (OSError, ValueError) as exc:
             report.append(f"Dataset '{dataset['name']}': refresh failed ({exc}).")
             continue

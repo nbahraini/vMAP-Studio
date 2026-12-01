@@ -42,7 +42,8 @@ def test_connector_endpoints_follow_shapes():
 def test_builtin_library_categories():
     masters = builtin_masters()
     assert categories(masters) == ["Basic Shapes", "Flowchart", "BPMN", "UML", "Network", "ERD",
-                                   "Electrical", "P&ID", "HVAC", "Floor Plan"]
+                                   "Electrical", "P&ID", "HVAC", "Floor Plan",
+                                   "Rack", "Storage / SAN"]
     kinds = {m.kind for m in masters}
     assert {"rect", "diamond", "database", "document", "terminator"} <= kinds
     assert all(m.id for m in masters) and len({m.id for m in masters}) == len(masters)
@@ -50,9 +51,11 @@ def test_builtin_library_categories():
     for master in masters:
         if master.svg:
             ET.fromstring(master.svg)  # artwork must be valid XML
-    assert len(masters) >= 80
+    assert len(masters) >= 92
     for category in ("Electrical", "P&ID", "HVAC", "Floor Plan"):
         assert sum(1 for m in masters if m.category == category) >= 8
+    for category in ("Rack", "Storage / SAN"):
+        assert sum(1 for m in masters if m.category == category) >= 6
 
 
 @pytest.fixture
@@ -543,6 +546,95 @@ def test_window_ai_generate(diagram_window):
     ok, report = win.ai_generate("login", transport=lambda prompt: _AI_ANSWER)
     assert ok and win.document.title == "Login Flow"
     assert len(win.document.page.shapes) == 6
+
+
+def test_mermaid_import_and_export():
+    from vmap.diagram.textio import export_mermaid, import_mermaid
+    doc, _report = import_mermaid(
+        "flowchart TD\n"
+        "    A([Start]) --> B[Enter data]\n"
+        "    B --> C{Valid?}\n"
+        "    C -->|Yes| D[(Database)]\n"
+        "    C -->|No| B\n")
+    by_text = {s.text: s for s in doc.page.shapes}
+    assert by_text["Start"].kind == "terminator"
+    assert by_text["Valid?"].kind == "diamond"
+    assert by_text["Database"].kind == "database"
+    labels = {c.label for c in doc.page.connectors}
+    assert {"Yes", "No"} <= labels
+    out = export_mermaid(doc)
+    assert out.startswith("flowchart TD")
+    assert '-->|Yes|' in out and '{' in out
+
+
+def test_plantuml_import():
+    from vmap.diagram.textio import import_plantuml
+    doc, _report = import_plantuml(
+        "@startuml\nstart\n:Receive order;\nif (In stock?) then (yes)\n"
+        ":Ship order;\nelse (no)\n:Backorder;\nendif\n:Send invoice;\nstop\n@enduml\n")
+    texts = [s.text for s in doc.page.shapes]
+    assert "In stock?" in texts and "Ship order" in texts and "Backorder" in texts
+    invoice = next(s for s in doc.page.shapes if s.text == "Send invoice")
+    incoming = [c for c in doc.page.connectors if c.target_id == invoice.id]
+    assert len(incoming) == 2  # both branches merge
+
+
+def test_dot_import():
+    from vmap.diagram.textio import import_dot
+    doc, _report = import_dot(
+        'digraph G {\n a [label="Web", shape=box];\n b [label="Store", shape=cylinder];\n'
+        ' a -> b [label="writes"];\n}\n')
+    by_text = {s.text: s for s in doc.page.shapes}
+    assert by_text["Store"].kind == "database"
+    assert doc.page.connectors[0].label == "writes"
+
+
+def test_xlsx_and_sqlite_datasets(tmp_path):
+    import sqlite3
+    import zipfile
+    from vmap.diagram.data import load_dataset
+    xlsx = tmp_path / "inv.xlsx"
+    shared = ('<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+              "<si><t>host</t></si><si><t>web-01</t></si></sst>")
+    sheet = ('<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+             '<sheetData><row r="1"><c r="A1" t="s"><v>0</v></c></row>'
+             '<row r="2"><c r="A2" t="s"><v>1</v></c></row></sheetData></worksheet>')
+    with zipfile.ZipFile(xlsx, "w") as package:
+        package.writestr("xl/sharedStrings.xml", shared)
+        package.writestr("xl/worksheets/sheet1.xml", sheet)
+    dataset = load_dataset(xlsx)
+    assert dataset["columns"] == ["host"] and dataset["rows"][0]["host"] == "web-01"
+    db = tmp_path / "inv.db"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE hosts (host TEXT, state TEXT)")
+    conn.execute("INSERT INTO hosts VALUES ('db-01', 'on')")
+    conn.commit()
+    conn.close()
+    dataset = load_dataset(db)
+    assert dataset["rows"][0] == {"host": "db-01", "state": "on"}
+
+
+def test_ai_modify_with_fake_transport():
+    from vmap.diagram.ai import generate_diagram, modify_diagram
+    doc, _ = generate_diagram("login", transport=lambda prompt: _AI_ANSWER)
+    revised_answer = _AI_ANSWER.replace(
+        '{"name": "weird", "kind": "hologram", "text": "Mystery"}',
+        '{"name": "reset", "kind": "rect", "text": "Reset password"}').replace(
+        '{"from": "check", "to": "nowhere"}', '{"from": "err", "to": "reset"}')
+    seen = {}
+    def fake(prompt):
+        seen["prompt"] = prompt
+        return revised_answer
+    revised, report = modify_diagram(doc, "add a password reset step", transport=fake)
+    assert "Login Flow" in seen["prompt"] and "Enter credentials" in seen["prompt"]
+    assert any(s.text == "Reset password" for s in revised.page.shapes)
+    assert any("Layout was regenerated" in line for line in report)
+
+
+def test_window_import_text(diagram_window):
+    win = diagram_window
+    ok, _report = win.import_text_content("flowchart TD\n A[One] --> B[Two]\n")
+    assert ok and len(win.document.page.shapes) == 2
 
 
 def test_window_save_and_reopen(diagram_window, tmp_path):

@@ -189,7 +189,15 @@ modify-existing-diagram prompts, Mermaid/PlantUML text import.
 diagram→Mermaid/PlantUML, analysis/suggestions (Gemini API connector).
 Phase 9 — performance (thousands of shapes), autosave/crash recovery,
 fidelity test corpus.
-Phase 10 — final integration polish.
+Phase 9 ✅ — text interchange (vmap/diagram/textio.py): Mermaid
+flowchart, PlantUML activity and Graphviz DOT import (common subsets,
+skips reported, shared AI layout engine) plus Mermaid export.
+Phase 10 ✅ — completion pack: XLSX (stdlib reader) and SQLite data
+sources for Phase 6 linking; Rack (6) and Storage / SAN (6) stencil
+sets in the house SVG style; AI Modify — revise the current diagram
+from an instruction via Gemini (full revised spec, layout regenerated,
+datasets carried over). Still open: true containers/swimlanes with
+drag semantics.
 
 Each phase lands as its own commit with tests; no phase claims the
 next phase's compatibility.

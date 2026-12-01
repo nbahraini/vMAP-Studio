@@ -180,6 +180,58 @@ _ENGINEERING_ART = {
 }
 _SVG_ART.update(_ENGINEERING_ART)
 
+# ------------------------------------------------------------ rack/SAN (Ph.10)
+_RACK_ART = {
+    "rack_cabinet": _svg('<rect x="22" y="2" width="56" height="96"/>'
+                         '<line x1="22" y1="18" x2="78" y2="18"/><line x1="22" y1="34" x2="78" y2="34"/>'
+                         '<line x1="22" y1="50" x2="78" y2="50"/><line x1="22" y1="66" x2="78" y2="66"/>'
+                         '<line x1="22" y1="82" x2="78" y2="82"/>', "0 0 100 100"),
+    "rack_server": _svg('<rect x="4" y="26" width="92" height="28"/><line x1="4" y1="40" x2="70" y2="40"/>'
+                        '<circle cx="82" cy="33" r="3"/><circle cx="82" cy="47" r="3"/>'),
+    "patch_panel": _svg('<rect x="4" y="28" width="92" height="24"/>'
+                        '<rect x="10" y="34" width="8" height="12"/><rect x="24" y="34" width="8" height="12"/>'
+                        '<rect x="38" y="34" width="8" height="12"/><rect x="52" y="34" width="8" height="12"/>'
+                        '<rect x="66" y="34" width="8" height="12"/><rect x="80" y="34" width="8" height="12"/>'),
+    "ups": _svg('<rect x="8" y="20" width="84" height="40"/>'
+                '<polyline points="54,26 40,44 50,44 44,56 64,36 53,36" fill="none"/>'
+                '<circle cx="24" cy="40" r="4"/>'),
+    "blank_panel": _svg('<rect x="4" y="30" width="92" height="20"/><circle cx="12" cy="40" r="2.5"/>'
+                        '<circle cx="88" cy="40" r="2.5"/>'),
+    "pdu": _svg('<rect x="38" y="4" width="24" height="92"/>'
+                '<rect x="44" y="12" width="12" height="10"/><rect x="44" y="30" width="12" height="10"/>'
+                '<rect x="44" y="48" width="12" height="10"/><rect x="44" y="66" width="12" height="10"/>'
+                '<rect x="44" y="84" width="12" height="8"/>', "0 0 100 100"),
+    "disk_array": _svg('<rect x="10" y="10" width="80" height="60"/>'
+                       '<rect x="18" y="18" width="12" height="12"/><rect x="36" y="18" width="12" height="12"/>'
+                       '<rect x="54" y="18" width="12" height="12"/><rect x="18" y="38" width="12" height="12"/>'
+                       '<rect x="36" y="38" width="12" height="12"/><rect x="54" y="38" width="12" height="12"/>'
+                       '<circle cx="80" cy="24" r="3"/><circle cx="80" cy="44" r="3"/>'),
+    "tape_library": _svg('<rect x="10" y="8" width="80" height="64"/><circle cx="34" cy="32" r="13"/>'
+                         '<circle cx="66" cy="32" r="13"/><line x1="18" y1="58" x2="82" y2="58"/>'
+                         '<line x1="18" y1="66" x2="82" y2="66"/>'),
+    "tape_drive": _svg('<rect x="14" y="16" width="72" height="48"/><circle cx="50" cy="36" r="12"/>'
+                       '<line x1="24" y1="56" x2="76" y2="56"/>'),
+    "san_switch": _svg('<rect x="4" y="26" width="92" height="28"/>'
+                       '<rect x="10" y="34" width="9" height="12"/><rect x="25" y="34" width="9" height="12"/>'
+                       '<rect x="40" y="34" width="9" height="12"/><rect x="55" y="34" width="9" height="12"/>'
+                       '<rect x="70" y="34" width="9" height="12"/><circle cx="90" cy="40" r="3"/>'),
+    "storage_array": _svg('<rect x="12" y="6" width="76" height="30"/><circle cx="30" cy="21" r="8"/>'
+                          '<line x1="46" y1="14" x2="80" y2="14"/><line x1="46" y1="28" x2="80" y2="28"/>'
+                          '<rect x="12" y="44" width="76" height="30"/>'
+                          '<line x1="20" y1="59" x2="80" y2="59"/>'),
+    "nas": _svg('<rect x="20" y="10" width="60" height="60"/><line x1="32" y1="18" x2="32" y2="62"/>'
+                '<line x1="46" y1="18" x2="46" y2="62"/><circle cx="66" cy="26" r="4"/>'
+                '<line x1="58" y1="52" x2="74" y2="52"/>'),
+}
+_SVG_ART.update(_RACK_ART)
+
+_RACK = [("Rack Cabinet", "rack_cabinet", 85.0, 150.0), ("Rack Server", "rack_server", 150.0, 45.0),
+         ("Patch Panel", "patch_panel", 150.0, 40.0), ("UPS", "ups", 140.0, 60.0),
+         ("Blank Panel", "blank_panel", 150.0, 32.0), ("PDU", "pdu", 45.0, 150.0)]
+_SAN = [("Disk Array", "disk_array", 125.0, 85.0), ("Tape Library", "tape_library", 125.0, 90.0),
+        ("Tape Drive", "tape_drive", 115.0, 65.0), ("SAN Switch", "san_switch", 150.0, 45.0),
+        ("Storage Array", "storage_array", 125.0, 95.0), ("NAS", "nas", 95.0, 85.0)]
+
 _ELECTRICAL = [("Resistor", "resistor", 95.0, 55.0), ("Capacitor", "capacitor", 95.0, 55.0),
                ("Ground", "ground", 70.0, 70.0), ("Battery", "battery", 95.0, 55.0),
                ("Switch", "switch", 95.0, 55.0), ("Lamp", "lamp", 80.0, 65.0),
@@ -216,7 +268,9 @@ _PALETTES = {"Basic Shapes": ("#dae8fc", "#6c8ebf"),
              "Electrical": ("#fdebd0", "#ca6f1e"),
              "P&ID": ("#d1f2eb", "#148f77"),
              "HVAC": ("#d6eaf8", "#2e86c1"),
-             "Floor Plan": ("#eaeded", "#616a6b")}
+             "Floor Plan": ("#eaeded", "#616a6b"),
+             "Rack": ("#eaf2f8", "#5d6d7e"),
+             "Storage / SAN": ("#f4ecf7", "#7d3c98")}
 
 
 def builtin_masters() -> list[Master]:
@@ -257,6 +311,10 @@ def builtin_masters() -> list[Master]:
     for name, key, w, h in _FLOOR:
         add("Floor Plan", name, "rect", w, h, svg=_SVG_ART[key])
     add("Floor Plan", "Wall", "rect", 160.0, 14.0)
+    for name, key, w, h in _RACK:
+        add("Rack", name, "rect", w, h, svg=_SVG_ART[key])
+    for name, key, w, h in _SAN:
+        add("Storage / SAN", name, "rect", w, h, svg=_SVG_ART[key])
     return masters
 
 

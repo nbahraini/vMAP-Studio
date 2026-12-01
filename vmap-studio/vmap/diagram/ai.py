@@ -187,3 +187,50 @@ def generate_diagram(description: str, api_key: str = "", model: str = DEFAULT_M
     spec, notes = parse_spec(answer)
     document, report = layout_document(spec)
     return document, report + notes
+
+
+def document_to_spec(document: DiagramDocument) -> dict[str, Any]:
+    """Serialize the current page into the AI spec format (names as ids)."""
+    page = document.page
+    ids: dict[str, str] = {}
+    shapes = []
+    for i, shape in enumerate(page.shapes):
+        name = shape.name or f"shape-{i + 1}"
+        base, suffix = name, 2
+        while name in ids.values():
+            name = f"{base}-{suffix}"
+            suffix += 1
+        ids[shape.id] = name
+        shapes.append({"name": name, "kind": shape.kind if shape.kind in KINDS else "rect",
+                       "text": shape.text or name})
+    connectors = [{"from": ids[c.source_id], "to": ids[c.target_id], "label": c.label}
+                  for c in page.connectors
+                  if c.source_id in ids and c.target_id in ids]
+    return {"title": document.title, "shapes": shapes, "connectors": connectors}
+
+
+def build_modify_prompt(document: DiagramDocument, instruction: str) -> str:
+    current = json.dumps(document_to_spec(document), indent=1)
+    return (
+        "You are a diagram editor for a Visio-like tool. Here is the current diagram "
+        "as JSON:\n\n" + current + "\n\nApply this change and output the COMPLETE "
+        "revised diagram as ONE JSON object in exactly the same schema — no markdown, "
+        "no commentary. Keep the ids of unchanged shapes identical so their identity "
+        f"is preserved.\n\nChange:\n{instruction}"
+    )
+
+
+def modify_diagram(document: DiagramDocument, instruction: str, api_key: str = "",
+                   model: str = DEFAULT_MODEL,
+                   transport: Callable[[str], str] | None = None
+                   ) -> tuple[DiagramDocument, list[str]]:
+    """Revise a diagram from an instruction. Layout is regenerated."""
+    prompt = build_modify_prompt(document, instruction)
+    if transport is None:
+        key = api_key or os.environ.get("GEMINI_API_KEY", "")
+        transport = lambda p: gemini_generate(p, key, model)  # noqa: E731
+    answer = transport(prompt)
+    spec, notes = parse_spec(answer)
+    revised, report = layout_document(spec)
+    revised.datasets = document.datasets
+    return revised, report + ["Layout was regenerated for the revised diagram."] + notes

@@ -121,6 +121,9 @@ class DiagramWindow(QMainWindow):
         action(tr("Data Graphics…"), self.data_graphics_dialog)
         action(tr("Refresh Data"), self.refresh_data)
         action(tr("AI Diagram…"), self.ai_diagram_dialog)
+        action(tr("AI Modify…"), self.ai_modify_dialog)
+        action(tr("Import Text…"), self.import_text_dialog)
+        action(tr("Export Mermaid…"), self.export_mermaid_dialog)
         toolbar.addSeparator()
         toolbar.addWidget(QLabel(tr("Page:")))
         self.page_box = QComboBox()
@@ -741,10 +744,11 @@ class DiagramWindow(QMainWindow):
         return True
 
     # ------------------------------------------------------------ data (Ph.6)
-    def link_data_file(self, path: Path, key_column: str, match: str = "text") -> list[str]:
+    def link_data_file(self, path: Path, key_column: str, match: str = "text",
+                       table: str = "") -> list[str]:
         from vmap.diagram.data import link_dataset, load_dataset
         try:
-            dataset = load_dataset(path)
+            dataset = load_dataset(path, table)
             report = link_dataset(self.document, dataset, key_column, match)
         except (OSError, ValueError) as exc:
             return [f"Link failed: {exc}"]
@@ -753,12 +757,27 @@ class DiagramWindow(QMainWindow):
 
     def link_data_dialog(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
-            self, tr("Link Data File"), "", tr("Data files (*.csv *.json)"))
+            self, tr("Link Data File"), "",
+            tr("Data files (*.csv *.json *.xlsx *.db *.sqlite *.sqlite3)"))
         if not path:
             return
-        from vmap.diagram.data import load_dataset
+        from vmap.diagram.data import load_dataset, sqlite_tables
+        table = ""
+        if Path(path).suffix.lower() in (".db", ".sqlite", ".sqlite3"):
+            try:
+                tables = sqlite_tables(Path(path))
+            except Exception as exc:  # sqlite3.Error without importing it here
+                QMessageBox.warning(self, tr("Link Data"), str(exc))
+                return
+            if len(tables) > 1:
+                table, ok = QInputDialog.getItem(
+                    self, tr("Link Data"), tr("Table:"), tables, 0, False)
+                if not ok:
+                    return
+            elif tables:
+                table = tables[0]
         try:
-            dataset = load_dataset(Path(path))
+            dataset = load_dataset(Path(path), table)
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, tr("Link Data"), str(exc))
             return
@@ -773,7 +792,7 @@ class DiagramWindow(QMainWindow):
         if not ok:
             return
         report = self.link_data_file(Path(path), key_column,
-                                     "text" if match == "shape text" else "name")
+                                     "text" if match == "shape text" else "name", table)
         self._show_report(tr("Link Data Report"), report)
 
     def data_graphics_dialog(self) -> None:
@@ -808,6 +827,94 @@ class DiagramWindow(QMainWindow):
         self._sync_page()
         if report:
             self._show_report(tr("Refresh Data"), report)
+
+    # ------------------------------------------------------- text I/O (Ph.9)
+    def import_text_content(self, text: str, fmt: str = "auto") -> tuple[bool, list[str]]:
+        from vmap.diagram.textio import import_text
+        try:
+            document, report = import_text(text, fmt)
+        except ValueError as exc:
+            return False, [str(exc)]
+        for master in self.masters:
+            if all(m.id != master.id for m in document.masters):
+                document.masters.append(master)
+        self._set_document(document)
+        return True, report
+
+    def import_text_dialog(self) -> None:
+        dialog = QDialog(self)
+        dialog.setWindowTitle(tr("Import Text Diagram"))
+        layout = QVBoxLayout(dialog)
+        format_box = QComboBox()
+        format_box.addItems(["auto", "mermaid", "plantuml", "dot"])
+        layout.addWidget(format_box)
+        editor = QPlainTextEdit()
+        editor.setPlaceholderText(tr("Paste a Mermaid flowchart, PlantUML activity "
+                                     "diagram or Graphviz DOT graph…"))
+        editor.setMinimumSize(480, 220)
+        layout.addWidget(editor)
+        buttons = QHBoxLayout()
+        load = QPushButton(tr("Load from File…"))
+        cancel = QPushButton(tr("Cancel"))
+        do_import = QPushButton(tr("Import"))
+        buttons.addWidget(load)
+        buttons.addStretch(1)
+        buttons.addWidget(cancel)
+        buttons.addWidget(do_import)
+        layout.addLayout(buttons)
+        cancel.clicked.connect(dialog.reject)
+
+        def load_file() -> None:
+            path, _ = QFileDialog.getOpenFileName(
+                self, tr("Load Text Diagram"), "",
+                tr("Text diagrams (*.mmd *.mermaid *.puml *.plantuml *.dot *.gv *.txt)"))
+            if path:
+                editor.setPlainText(Path(path).read_text(encoding="utf-8", errors="replace"))
+
+        load.clicked.connect(load_file)
+
+        def run() -> None:
+            text = editor.toPlainText().strip()
+            if not text:
+                return
+            ok, report = self.import_text_content(text, format_box.currentText())
+            if ok:
+                dialog.accept()
+                self._show_report(tr("Import Text Diagram"), report)
+            else:
+                QMessageBox.warning(dialog, tr("Import Text Diagram"), "\n".join(report))
+
+        do_import.clicked.connect(run)
+        dialog.exec()
+
+    def export_mermaid_dialog(self) -> None:
+        from vmap.diagram.textio import export_mermaid
+        text = export_mermaid(self.document)
+        dialog = QDialog(self)
+        dialog.setWindowTitle(tr("Export Mermaid"))
+        layout = QVBoxLayout(dialog)
+        editor = QPlainTextEdit(text)
+        editor.setReadOnly(True)
+        editor.setMinimumSize(480, 260)
+        layout.addWidget(editor)
+        buttons = QHBoxLayout()
+        save = QPushButton(tr("Save as .mmd…"))
+        close = QPushButton(tr("Close"))
+        buttons.addStretch(1)
+        buttons.addWidget(close)
+        buttons.addWidget(save)
+        layout.addLayout(buttons)
+        close.clicked.connect(dialog.accept)
+
+        def save_file() -> None:
+            path, _ = QFileDialog.getSaveFileName(self, tr("Save Mermaid"),
+                                                  "diagram.mmd", tr("Mermaid (*.mmd)"))
+            if path:
+                Path(path).write_text(text, encoding="utf-8")
+                dialog.accept()
+
+        save.clicked.connect(save_file)
+        dialog.exec()
 
     # ------------------------------------------------------------ AI (Phase 8)
     def ai_generate(self, description: str, api_key: str = "",
@@ -868,6 +975,65 @@ class DiagramWindow(QMainWindow):
                 generate.setEnabled(True)
                 generate.setText(tr("Generate"))
         generate.clicked.connect(run)
+        dialog.exec()
+
+    def ai_modify(self, instruction: str, api_key: str = "",
+                  transport=None) -> tuple[bool, list[str]]:
+        """Revise the current diagram from an instruction (Phase 10)."""
+        from vmap.diagram.ai import modify_diagram
+        try:
+            document, report = modify_diagram(self.document, instruction,
+                                              api_key=api_key, transport=transport)
+        except ValueError as exc:
+            return False, [str(exc)]
+        for master in self.masters:
+            if all(m.id != master.id for m in document.masters):
+                document.masters.append(master)
+        self._set_document(document)
+        return True, report
+
+    def ai_modify_dialog(self) -> None:
+        import os
+        dialog = QDialog(self)
+        dialog.setWindowTitle(tr("AI Modify Diagram (Gemini)"))
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel(tr("What should change in the current diagram?")))
+        instruction = QPlainTextEdit()
+        instruction.setPlaceholderText(
+            tr("e.g. Add a password-reset branch after the validation step."))
+        instruction.setMinimumSize(440, 80)
+        layout.addWidget(instruction)
+        layout.addWidget(QLabel(tr("Gemini API key (or set GEMINI_API_KEY):")))
+        key_edit = QLineEdit(os.environ.get("GEMINI_API_KEY", ""))
+        key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        layout.addWidget(key_edit)
+        buttons = QHBoxLayout()
+        apply_button = QPushButton(tr("Apply Change"))
+        cancel = QPushButton(tr("Cancel"))
+        buttons.addStretch(1)
+        buttons.addWidget(cancel)
+        buttons.addWidget(apply_button)
+        layout.addLayout(buttons)
+        cancel.clicked.connect(dialog.reject)
+
+        def run() -> None:
+            text = instruction.toPlainText().strip()
+            if not text:
+                return
+            apply_button.setEnabled(False)
+            apply_button.setText(tr("Working…"))
+            from PySide6.QtWidgets import QApplication
+            QApplication.processEvents()
+            ok, report = self.ai_modify(text, key_edit.text().strip())
+            if ok:
+                dialog.accept()
+                self._show_report(tr("AI Modify"), report)
+            else:
+                QMessageBox.warning(dialog, tr("AI Modify"), "\n".join(report))
+                apply_button.setEnabled(True)
+                apply_button.setText(tr("Apply Change"))
+
+        apply_button.clicked.connect(run)
         dialog.exec()
 
     def open_vsd_file(self, path: Path) -> bool:
