@@ -117,6 +117,10 @@ class DiagramWindow(QMainWindow):
         action(tr("Import SVG…"), lambda: self.import_svg())
         action(tr("Export VSDX…"), lambda: self.export_vsdx_file())
         toolbar.addSeparator()
+        action(tr("Link Data…"), self.link_data_dialog)
+        action(tr("Data Graphics…"), self.data_graphics_dialog)
+        action(tr("Refresh Data"), self.refresh_data)
+        toolbar.addSeparator()
         toolbar.addWidget(QLabel(tr("Page:")))
         self.page_box = QComboBox()
         self.page_box.currentIndexChanged.connect(self._switch_page)
@@ -650,6 +654,10 @@ class DiagramWindow(QMainWindow):
         name = self.path.name if self.path else tr("Untitled Diagram")
         self.setWindowTitle(f"{name}{' •' if dirty else ''} — {tr('Diagram')}")
 
+    def _sync_page(self) -> None:
+        """Rebuild the scene after model-level changes (data linking/graphics)."""
+        self._reload_scene()
+
     def _set_document(self, document: DiagramDocument, path: Optional[Path] = None) -> None:
         self.document = document
         self.path = path
@@ -730,6 +738,75 @@ class DiagramWindow(QMainWindow):
         self._set_document(document)  # native path stays None: Save writes .vdiag.json
         self._show_report(tr("VSDX Import Report"), report)
         return True
+
+    # ------------------------------------------------------------ data (Ph.6)
+    def link_data_file(self, path: Path, key_column: str, match: str = "text") -> list[str]:
+        from vmap.diagram.data import link_dataset, load_dataset
+        try:
+            dataset = load_dataset(path)
+            report = link_dataset(self.document, dataset, key_column, match)
+        except (OSError, ValueError) as exc:
+            return [f"Link failed: {exc}"]
+        self._sync_page()
+        return report
+
+    def link_data_dialog(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, tr("Link Data File"), "", tr("Data files (*.csv *.json)"))
+        if not path:
+            return
+        from vmap.diagram.data import load_dataset
+        try:
+            dataset = load_dataset(Path(path))
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, tr("Link Data"), str(exc))
+            return
+        key_column, ok = QInputDialog.getItem(
+            self, tr("Link Data"), tr("Match shapes against which column?"),
+            dataset["columns"], 0, False)
+        if not ok:
+            return
+        match, ok = QInputDialog.getItem(
+            self, tr("Link Data"), tr("Match the column against:"),
+            ["shape text", "shape name"], 0, False)
+        if not ok:
+            return
+        report = self.link_data_file(Path(path), key_column,
+                                     "text" if match == "shape text" else "name")
+        self._show_report(tr("Link Data Report"), report)
+
+    def data_graphics_dialog(self) -> None:
+        if not self.document.datasets:
+            QMessageBox.information(self, tr("Data Graphics"),
+                                    tr("Link a data file first."))
+            return
+        columns = self.document.datasets[-1]["columns"]
+        field, ok = QInputDialog.getItem(
+            self, tr("Data Graphics"), tr("Field:"), columns, 0, False)
+        if not ok:
+            return
+        mode_label, ok = QInputDialog.getItem(
+            self, tr("Data Graphics"), tr("Show it as:"),
+            [tr("Colour by category"), tr("Colour by value (gradient)"),
+             tr("Text callout under shape")], 0, False)
+        if not ok:
+            return
+        mode = {"Colour by category": "category",
+                "Colour by value (gradient)": "numeric",
+                "Text callout under shape": "callout"}[mode_label]
+        self.apply_data_graphics(field, mode)
+
+    def apply_data_graphics(self, field: str, mode: str) -> None:
+        from vmap.diagram.data import set_data_graphics
+        set_data_graphics(self.document, field, mode)
+        self._sync_page()
+
+    def refresh_data(self) -> None:
+        from vmap.diagram.data import refresh_datasets
+        report = refresh_datasets(self.document)
+        self._sync_page()
+        if report:
+            self._show_report(tr("Refresh Data"), report)
 
     def open_vsd_file(self, path: Path) -> bool:
         from vmap.diagram.vsd import import_vsd

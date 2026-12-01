@@ -106,6 +106,7 @@ class DiagramShape:
     visible: bool = True
     properties: dict[str, Any] = field(default_factory=dict)   # custom shape data
     extras: dict[str, Any] = field(default_factory=dict)       # preserved unknown data
+    data_link: Optional[dict[str, Any]] = None                 # {"dataset": name, "key": value}
 
     def anchor(self, side: str) -> tuple[float, float]:
         """Absolute position of a side's anchor point (center of that side)."""
@@ -130,7 +131,8 @@ class DiagramShape:
                 "text_color": self.text_color, "layer_id": self.layer_id,
                 "master_id": self.master_id, "group_id": self.group_id,
                 "locked": self.locked, "visible": self.visible,
-                "properties": self.properties, "extras": self.extras}
+                "properties": self.properties, "extras": self.extras,
+                "data_link": self.data_link}
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "DiagramShape":
@@ -246,6 +248,8 @@ class DiagramDocument:
     pages: list[DiagramPage] = field(default_factory=list)
     masters: list[Master] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
+    datasets: list[dict[str, Any]] = field(default_factory=list)  # see diagram/data.py
+    data_graphics: dict[str, Any] = field(default_factory=dict)   # active data-graphics rule
 
     def __post_init__(self) -> None:
         if not self.pages:
@@ -259,7 +263,8 @@ class DiagramDocument:
         return {"schema": SCHEMA, "id": self.id, "title": self.title,
                 "pages": [p.to_dict() for p in self.pages],
                 "masters": [m.to_dict() for m in self.masters],
-                "metadata": self.metadata}
+                "metadata": self.metadata,
+                "datasets": self.datasets, "data_graphics": self.data_graphics}
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "DiagramDocument":
@@ -268,4 +273,6 @@ class DiagramDocument:
         return cls(id=d.get("id") or _uid(), title=d.get("title", "Untitled Diagram"),
                    pages=[DiagramPage.from_dict(p) for p in d.get("pages", [])],
                    masters=[Master.from_dict(m) for m in d.get("masters", [])],
-                   metadata=d.get("metadata", {}))
+                   metadata=d.get("metadata", {}),
+                   datasets=d.get("datasets", []),
+                   data_graphics=d.get("data_graphics", {}))

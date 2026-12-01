@@ -253,6 +253,14 @@ class ShapeItem(QGraphicsItem):
             else:
                 painter.drawText(rect.adjusted(6, 4, -6, -4),
                                  Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, s.text)
+        callout = s.extras.get("callout")
+        if callout and not self.editing:
+            font = QFont()
+            font.setPointSizeF(max(7.0, s.font_size - 2.5))
+            painter.setFont(font)
+            painter.setPen(QPen(QColor("#444444")))
+            painter.drawText(QRectF(0, s.h + 2, s.w, 16),
+                             Qt.AlignmentFlag.AlignCenter, str(callout))
         if self.isSelected():
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.setPen(QPen(QColor("#2f7de1"), 1.2, Qt.PenStyle.DashLine))

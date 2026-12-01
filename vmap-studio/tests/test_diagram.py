@@ -422,6 +422,69 @@ def test_vsd_adapter_requires_libreoffice(monkeypatch):
         vsd.import_vsd("anything.vsd")
 
 
+def _servers_doc():
+    doc = DiagramDocument(title="Servers")
+    a = DiagramShape(kind="rect", x=0, y=0, text="web-01")
+    b = DiagramShape(kind="rect", x=200, y=0, text="db-01")
+    c = DiagramShape(kind="rect", x=400, y=0, text="cache-01")
+    doc.page.shapes += [a, b, c]
+    return doc, a, b, c
+
+
+def test_data_link_csv_and_graphics(tmp_path):
+    from vmap.diagram.data import (link_dataset, load_dataset, refresh_datasets,
+                                   set_data_graphics)
+    csv_path = tmp_path / "servers.csv"
+    csv_path.write_text("host,status,load\nweb-01,up,20\ndb-01,down,95\nghost-01,up,5\n",
+                        encoding="utf-8")
+    doc, a, b, c = _servers_doc()
+    dataset = load_dataset(csv_path)
+    report = link_dataset(doc, dataset, "host")
+    assert a.data_link == {"dataset": "servers", "key": "web-01"}
+    assert a.properties["status"] == "up" and b.properties["load"] == "95"
+    assert c.data_link is None
+    assert any("ghost-01" in line for line in report)
+    set_data_graphics(doc, "status", "category")
+    assert a.fill != b.fill  # up vs down get different colours
+    set_data_graphics(doc, "load", "numeric")
+    assert a.fill != b.fill  # gradient: 20 vs 95
+    set_data_graphics(doc, "status", "callout")
+    assert a.extras["callout"] == "status: up"
+    # refresh picks up edited values
+    csv_path.write_text("host,status,load\nweb-01,down,88\ndb-01,up,10\n", encoding="utf-8")
+    refresh_datasets(doc)
+    assert a.properties["status"] == "down"
+    assert a.extras["callout"] == "status: down"
+    # datasets + links survive a document round-trip
+    clone = DiagramDocument.from_dict(json.loads(json.dumps(doc.to_dict())))
+    assert clone.datasets and clone.datasets[0]["name"] == "servers"
+    assert clone.page.shapes[0].data_link["key"] == "web-01"
+    assert clone.data_graphics["mode"] == "callout"
+
+
+def test_data_link_json(tmp_path):
+    from vmap.diagram.data import link_dataset, load_dataset
+    json_path = tmp_path / "nodes.json"
+    json_path.write_text('[{"node": "web-01", "role": "frontend"}]', encoding="utf-8")
+    doc, a, _b, _c = _servers_doc()
+    link_dataset(doc, load_dataset(json_path), "node")
+    assert a.properties["role"] == "frontend"
+
+
+def test_window_link_data(diagram_window, tmp_path):
+    csv_path = tmp_path / "hosts.csv"
+    csv_path.write_text("host,state\nAlpha,on\nBeta,off\n", encoding="utf-8")
+    win = diagram_window
+    from vmap.diagram.model import DiagramShape
+    win.document.page.shapes.append(DiagramShape(kind="rect", text="Alpha"))
+    report = win.link_data_file(csv_path, "host")
+    assert any("Linked 1 shape" in line for line in report)
+    shape = win.document.page.shapes[-1]
+    assert shape.properties["state"] == "on"
+    win.apply_data_graphics("state", "callout")
+    assert shape.extras["callout"] == "state: on"
+
+
 def test_window_save_and_reopen(diagram_window, tmp_path):
     from PySide6.QtCore import QPointF
     win = diagram_window

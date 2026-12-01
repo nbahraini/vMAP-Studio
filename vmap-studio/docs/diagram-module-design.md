@@ -155,7 +155,14 @@ endpoints, outline/fill polygon duplicates are removed. Verified
 end-to-end on a real Visio binary file (Apache POI test corpus) and on
 LibreOffice's own ODG output. Fidelity is bounded by the converter and
 the import report says so, naming the LibreOffice version used.
-Phase 6 — data linking (CSV/XLSX/SQLite), data graphics, containers,
+Phase 6 ✅ (data half) — data linking (vmap/diagram/data.py): CSV/JSON
+datasets stored on the document, rows linked to shapes by key column
+matched against shape text or name, row fields copied into shape custom
+properties (which round-trip to VSDX shape data), refresh re-reads the
+source file and updates linked shapes in place. Data graphics: colour
+by category, colour by numeric gradient, and text callouts rendered
+under shapes. Still open from the original Phase 6 line: XLSX/SQLite
+sources, containers,
 groups v2, shape protection.
 Phase 7 — engineering libraries (rack, SAN, electrical, floor plan),
 specialised tools.
