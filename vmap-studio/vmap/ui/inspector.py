@@ -336,6 +336,10 @@ class InspectorPanel(QScrollArea):
     def _on_font(self, font: QFont) -> None:
         self._set_style("font_family", font.family())
 
+    def apply_style(self, key: str, value: Any) -> None:
+        """Public entry for the ribbon-mode palette / colour strip."""
+        self._set_style(key, value)
+
     def _set_style(self, key: str, value: Any) -> None:
         if self._updating or self.document is None:
             return

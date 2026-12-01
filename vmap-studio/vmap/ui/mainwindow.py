@@ -17,7 +17,7 @@ from typing import Any, Callable, Optional
 
 from PySide6.QtCore import QByteArray, QEvent, QPoint, QSize, Qt, QTimer
 from PySide6.QtGui import QAction, QActionGroup, QKeySequence, QPalette
-from PySide6.QtWidgets import (QApplication, QDockWidget, QFileDialog, QHBoxLayout,
+from PySide6.QtWidgets import (QApplication, QComboBox, QDockWidget, QFileDialog, QHBoxLayout,
                                QInputDialog, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox,
                                QPlainTextEdit, QSpinBox, QTabBar, QTextEdit, QToolBar,
                                QToolButton, QVBoxLayout, QWidget)
@@ -39,7 +39,9 @@ from vmap.ui.findbar import FindBar
 from vmap.ui.icons import make_icon
 from vmap.ui.inspector import InspectorPanel
 from vmap.ui.navigator import NavigatorWidget
+from vmap.ui.ribbon import ColorStrip, PalettePanel, RibbonBar
 from vmap.ui.tasks import run_in_background
+from vmap.ui.uimodes import RIBBON_MODES, UI_MODE_NAMES, UI_MODES, apply_ui_mode
 
 log = logging.getLogger(__name__)
 IS_MAC = sys.platform == "darwin"
@@ -81,6 +83,8 @@ class MainWindow(QMainWindow):
         self._count_cache: tuple = (None, -1, 0)
         self._lossy_source: Optional[Path] = None
         self._busy = False
+        self._ui_mode = "classic"
+        self._mode_combo: Optional[QComboBox] = None
         self._zen = False
         self._zen_state: dict[str, bool] = {}
         self._was_maximized = False
@@ -91,6 +95,11 @@ class MainWindow(QMainWindow):
         self.findbar.hide()
         self.inspector = InspectorPanel(self.view, ctx.themes, self)
         self.navigator = NavigatorWidget(self.view, self)
+        self.ribbon = RibbonBar(self)
+        self.ribbon.hide()
+        self.palette_panel = PalettePanel(ctx.themes, self)
+        self.color_strip = ColorStrip(self)
+        self.color_strip.hide()
         self._build_central()
         self._build_docks()
         self._build_actions()
@@ -103,6 +112,7 @@ class MainWindow(QMainWindow):
         self._apply_toolbar_style()
         self._set_document(Document(self._new_workbook(), undo_limit=self._undo_limit()))
         self._restore_window_state()
+        self._apply_ui_mode(self._pref("ui/mode", "classic"), initial=True)
 
     # ================================================================ settings
     def _pref(self, key: str, default: str = "") -> str:
@@ -142,8 +152,10 @@ class MainWindow(QMainWindow):
         v = QVBoxLayout(central)
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(0)
+        v.addWidget(self.ribbon)
         v.addWidget(self.view, 1)
         v.addWidget(self.findbar)
+        v.addWidget(self.color_strip)
         self.bottom_bar = QWidget()
         h = QHBoxLayout(self.bottom_bar)
         h.setContentsMargins(4, 0, 4, 0)
@@ -299,6 +311,17 @@ class MainWindow(QMainWindow):
         self.theme_menu.aboutToShow.connect(self._fill_theme_menu)
         self.theme_menu.menuAction().setIconText(tr("Theme"))
         self._icon_actions.append((self.theme_menu.menuAction(), "theme"))
+        # UI mode (Classic / Visio / EdrawMax) — shared by menu, ribbon and preferences
+        self.ui_mode_group = QActionGroup(self)
+        self.ui_mode_group.setExclusive(True)
+        self.mode_actions: dict[str, QAction] = {}
+        for mode in UI_MODES:
+            a = QAction(tr(UI_MODE_NAMES[mode]), self)
+            a.setCheckable(True)
+            a.setData(mode)
+            a.triggered.connect(lambda checked=False, m=mode: self._apply_ui_mode(m))
+            self.ui_mode_group.addAction(a)
+            self.mode_actions[mode] = a
 
     def _build_toolbar(self) -> None:
         tb = QToolBar(tr("Main Toolbar"), self)
@@ -355,6 +378,9 @@ class MainWindow(QMainWindow):
             action.setText(text)
             m.addAction(action)
         m.addAction(self.a_grid)
+        m.addSeparator()
+        mode_menu = m.addMenu(tr("UI &Mode"))
+        mode_menu.addActions(list(self.mode_actions.values()))
 
         m = mb.addMenu(tr("&Insert"))
         m.addActions([self.a_topic, self.a_topic_before, self.a_subtopic, self.a_parent])
@@ -421,6 +447,14 @@ class MainWindow(QMainWindow):
         v.context_menu_requested.connect(self._show_context_menu)
         v.zoom_changed.connect(self._on_zoom)
         self.findbar.closed.connect(lambda: self.view.setFocus())
+        self.palette_panel.shape_chosen.connect(
+            lambda shape: self.inspector.apply_style("shape", shape))
+        self.palette_panel.structure_chosen.connect(
+            lambda sid: self._set_sheet_attr("structure", sid, tr("Change Structure")))
+        self.palette_panel.theme_chosen.connect(
+            lambda tid: self._set_sheet_attr("theme_id", tid, tr("Change Theme")))
+        self.color_strip.fill_chosen.connect(
+            lambda color: self.inspector.apply_style("fill", color))
 
     def _apply_icons(self) -> None:
         color = self.palette().color(QPalette.ColorRole.ButtonText)
@@ -431,6 +465,122 @@ class MainWindow(QMainWindow):
         self.toolbar.setToolButtonStyle(TOOLBAR_STYLE_MAP.get(
             self._pref("pref/toolbar_style", "text_under"),
             Qt.ToolButtonStyle.ToolButtonTextUnderIcon))
+
+    # ================================================================ UI modes
+    def _ribbon_spec(self, mode: str):
+        file_tab = (tr("File"), ((tr("Workbook"), (self.a_new, self.a_open, self.a_save)),
+                                 (tr("Save As"), (self.a_save_as, self.a_save_copy)),
+                                 (tr("Export"), (self.a_export_png, self.a_export_svg)),
+                                 (tr("Document"), (self.a_props, self.a_prefs)),
+                                 (tr("Exit"), (self.a_quit,))))
+        help_tab = (tr("Help"), ((tr("Help"), (self.a_shortcuts, self.a_diagnostics,
+                                               self.a_about)),))
+        modes = tuple(self.mode_actions[m] for m in UI_MODES)
+        if mode == "visio":
+            return (
+                file_tab,
+                (tr("Home"), ((tr("Undo"), (self.a_undo, self.a_redo)),
+                              (tr("Clipboard"), (self.a_cut, self.a_copy, self.a_paste,
+                                                 self.a_duplicate, self.a_delete)),
+                              (tr("Topics"), (self.a_topic, self.a_subtopic)),
+                              (tr("Map"), (self.structure_menu, self.theme_menu)),
+                              (tr("Find"), (self.a_find, self.a_replace)))),
+                (tr("Insert"), ((tr("Topics"), (self.a_topic, self.a_topic_before,
+                                                self.a_subtopic, self.a_parent)),
+                                (tr("Notes"), (self.a_note,)),
+                                (tr("Sheets"), (self.a_new_sheet,)))),
+                (tr("Draw"), ((tr("Edit"), (self.a_select_all, self.a_edit_topic)),
+                              (tr("Branches"), (self.a_fold, self.a_expand_all,
+                                                self.a_collapse_all)))),
+                (tr("Design"), ((tr("Map Design"), (self.structure_menu, self.theme_menu)),
+                                (tr("Canvas"), (self.a_grid,)),
+                                (tr("Document"), (self.a_props,)))),
+                (tr("Data"), ((tr("Sort"), (self.a_sort_az, self.a_sort_za)),
+                              (tr("Find"), (self.a_find, self.a_replace, self.a_find_next,
+                                            self.a_find_prev)))),
+                (tr("Process"), ((tr("Branches"), (self.a_fold, self.a_expand_all,
+                                                   self.a_collapse_all)),
+                                 (tr("Order"), (self.a_move_up, self.a_move_down)))),
+                (tr("Review"), ((tr("Check"), (self.a_diagnostics, self.a_props)),
+                                (tr("Reference"), (self.a_shortcuts,)))),
+                (tr("View"), ((tr("Zoom"), (self.a_zoom_out, self.a_zoom_in, self.a_actual,
+                                            self.a_fit, self.a_center)),
+                              (tr("Window"), (self.a_full_screen, self.a_zen, self.a_grid)),
+                              (tr("UI Mode"), modes))),
+                help_tab,
+            )
+        return (
+            file_tab,
+            (tr("Home"), ((tr("Undo"), (self.a_undo, self.a_redo)),
+                          (tr("Clipboard"), (self.a_cut, self.a_copy, self.a_paste,
+                                             self.a_delete)),
+                          (tr("Topics"), (self.a_topic, self.a_subtopic)),
+                          (tr("Zoom"), (self.a_zoom_out, self.a_zoom_in, self.a_fit)),
+                          (tr("Find"), (self.a_find,)))),
+            (tr("Insert"), ((tr("Topics"), (self.a_topic, self.a_topic_before,
+                                            self.a_subtopic, self.a_parent)),
+                            (tr("Notes"), (self.a_note,)),
+                            (tr("Sheets"), (self.a_new_sheet,)))),
+            (tr("Page Layout"), ((tr("Map"), (self.structure_menu, self.theme_menu)),
+                                 (tr("Canvas"), (self.a_grid,)),
+                                 (tr("Document"), (self.a_props,)))),
+            (tr("View"), ((tr("Zoom"), (self.a_zoom_out, self.a_zoom_in, self.a_actual,
+                                        self.a_fit, self.a_center)),
+                          (tr("Window"), (self.a_full_screen, self.a_zen)),
+                          (tr("UI Mode"), modes))),
+            (tr("Symbols"), ((tr("Libraries"), (self.structure_menu, self.theme_menu)),
+                             (tr("Branches"), (self.a_expand_all, self.a_collapse_all)),
+                             (tr("Sort"), (self.a_sort_az, self.a_sort_za)))),
+            help_tab,
+        )
+
+    def _build_ribbon(self) -> None:
+        self.ribbon.rebuild(self._ribbon_spec(self._ui_mode))
+        if self._mode_combo is None:
+            corner = QWidget()
+            row = QHBoxLayout(corner)
+            row.setContentsMargins(4, 2, 8, 2)
+            row.setSpacing(4)
+            row.addWidget(QLabel(tr("UI:")))
+            combo = QComboBox()
+            for mode in UI_MODES:
+                combo.addItem(tr(UI_MODE_NAMES[mode]), mode)
+            combo.currentIndexChanged.connect(
+                lambda _i: self._apply_ui_mode(combo.currentData() or "classic"))
+            row.addWidget(combo)
+            self._mode_combo = combo
+            self.ribbon.set_mode_selector(corner)
+
+    def _apply_ui_mode(self, mode: str, *, initial: bool = False) -> None:
+        if mode not in UI_MODES:
+            mode = "classic"
+        self._ui_mode = mode
+        if not initial:
+            self._store("ui/mode", mode)
+        app = QApplication.instance()
+        if app is not None:
+            apply_ui_mode(app, mode)
+        ribbon_mode = mode in RIBBON_MODES
+        self.ribbon.setVisible(ribbon_mode)
+        self.menuBar().setVisible(not ribbon_mode)
+        self.toolbar.setVisible(not ribbon_mode)
+        self.color_strip.setVisible(mode == "edraw")
+        if ribbon_mode:
+            self._build_ribbon()
+            self.palette_panel.set_mode(mode)
+            self.nav_dock.setWidget(self.palette_panel)
+            self.nav_dock.setWindowTitle(tr("Shapes") if mode == "visio" else tr("Libraries"))
+        else:
+            self.nav_dock.setWidget(self.navigator)
+            self.nav_dock.setWindowTitle(tr("Overview"))
+        self.mode_actions[mode].setChecked(True)
+        if self._mode_combo is not None and self._mode_combo.currentData() != mode:
+            self._mode_combo.blockSignals(True)
+            index = self._mode_combo.findData(mode)
+            if index >= 0:
+                self._mode_combo.setCurrentIndex(index)
+            self._mode_combo.blockSignals(False)
+        self._apply_icons()
 
     def _restore_window_state(self) -> None:
         restored = False
@@ -1046,14 +1196,19 @@ class MainWindow(QMainWindow):
         values = {"default_theme": self._pref("pref/default_theme", "classic"),
                   "default_structure": self._pref("pref/default_structure", DEFAULT_STRUCTURE),
                   "undo_limit": str(self._undo_limit()),
-                  "toolbar_style": self._pref("pref/toolbar_style", "text_under")}
+                  "toolbar_style": self._pref("pref/toolbar_style", "text_under"),
+                  "ui_mode": self._ui_mode}
         dialog = PreferencesDialog(self, self.ctx.themes, values)
         if not dialog.exec():
             return
-        for key, value in dialog.values().items():
+        result = dialog.values()
+        ui_mode = result.pop("ui_mode", self._ui_mode)
+        for key, value in result.items():
             self._store(f"pref/{key}", value)
         self._apply_toolbar_style()
         self.document.undo_stack.limit = self._undo_limit()
+        if ui_mode != self._ui_mode:
+            self._apply_ui_mode(ui_mode)
 
     def show_properties(self) -> None:
         self._commit_edits()

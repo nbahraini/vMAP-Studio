@@ -19,6 +19,7 @@ from vmap.i18n import tr
 from vmap.mindmap.layouts import DEFAULT_STRUCTURE, STRUCTURES
 from vmap.themes.engine import ThemeRegistry
 from vmap.ui.inspector import format_time
+from vmap.ui.uimodes import UI_MODE_NAMES
 
 if TYPE_CHECKING:
     from vmap.ui.context import AppContext
@@ -74,12 +75,19 @@ class PreferencesDialog(QDialog):
         for key, name in TOOLBAR_STYLES.items():
             self.toolbar.addItem(tr(name), key)
         _select(self.toolbar, values.get("toolbar_style"))
+        self.ui_mode = QComboBox()
+        for key, name in UI_MODE_NAMES.items():
+            self.ui_mode.addItem(tr(name), key)
+        _select(self.ui_mode, values.get("ui_mode"))
         form = QFormLayout()
         form.addRow(tr("Default theme for new maps:"), self.theme)
         form.addRow(tr("Default structure:"), self.structure)
         form.addRow(tr("Undo history limit:"), self.undo)
         form.addRow(tr("Toolbar buttons:"), self.toolbar)
-        note = QLabel(tr("Theme and structure defaults apply to new workbooks and sheets."))
+        form.addRow(tr("UI mode:"), self.ui_mode)
+        note = QLabel(tr("Theme and structure defaults apply to new workbooks and sheets. "
+                         "The UI mode restyles the whole window (Classic menus, Visio dark "
+                         "ribbon, or EdrawMax light ribbon)."))
         note.setWordWrap(True)
         layout = QVBoxLayout(self)
         layout.addLayout(form)
@@ -90,7 +98,8 @@ class PreferencesDialog(QDialog):
         return {"default_theme": self.theme.currentData() or "classic",
                 "default_structure": self.structure.currentData() or DEFAULT_STRUCTURE,
                 "undo_limit": str(self.undo.value()),
-                "toolbar_style": self.toolbar.currentData() or "text_under"}
+                "toolbar_style": self.toolbar.currentData() or "text_under",
+                "ui_mode": self.ui_mode.currentData() or "classic"}
 
 
 class PngOptionsDialog(QDialog):
