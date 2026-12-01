@@ -129,8 +129,14 @@ or F2), grid snap while dragging, rotation/flip rendering + controls,
 alignment/distribute, layers UI (add/rename/delete/show/lock/assign),
 SVG page export and SVG import as a native vector shape. (Plain-text
 inline editing only; rich-text runs arrive with the Phase 6 text work.)
-Phase 3 — stencil/template engine: custom stencils, VSSX import,
-template gallery, more built-in libraries (BPMN, UML, network, ERD).
+Phase 3 ✅ — stencil/template engine: libraries grown to 44 masters
+(Basic, Flowchart, BPMN, UML, Network, ERD; icon masters are original
+inline SVG artwork), stencil search, custom "My Shapes" (add selection,
+right-click remove, persisted in the settings DB, native JSON
+save/open), VSSX/VSSM import with geometry approximation + preserved
+master XML + a written compatibility report, and a template gallery
+(Flowchart, Organization Chart, Network Diagram, UML Class Diagram).
+VSSX export arrives with the Phase 4 VSDX writer.
 Phase 4 — VSDX import/export + compatibility report + round-trip tests.
 Phase 5 — legacy VSD via the LibreOffice/libvisio adapter.
 Phase 6 — data linking (CSV/XLSX/SQLite), data graphics, containers,
