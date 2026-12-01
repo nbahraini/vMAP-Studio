@@ -16,7 +16,7 @@ SCHEMA = 1
 
 SHAPE_KINDS = ("rect", "rounded_rect", "ellipse", "diamond", "parallelogram",
                "terminator", "hexagon", "triangle", "document", "database",
-               "text", "line", "svg")
+               "envelope", "note", "text", "line", "svg")
 CONNECTOR_KINDS = ("straight", "right_angle", "curved")
 
 # A4 portrait in points; pages default to A4 landscape.
@@ -46,7 +46,12 @@ class Layer:
 
 @dataclass
 class Master:
-    """A reusable shape definition (built-in stencil entry or Visio master)."""
+    """A reusable shape definition (built-in stencil entry or Visio master).
+
+    When `svg` is non-empty the master is artwork-backed: placing it creates
+    an "svg" shape carrying that artwork. `extras` preserves source data
+    (e.g. the original Visio master XML) for fidelity.
+    """
     id: str = field(default_factory=_uid)
     name: str = ""
     kind: str = "rect"
@@ -54,19 +59,25 @@ class Master:
     height: float = 60.0
     fill: str = "#dae8fc"
     stroke: str = "#6c8ebf"
+    stroke_width: float = 1.5
     category: str = ""
+    svg: str = ""
+    extras: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {"id": self.id, "name": self.name, "kind": self.kind,
                 "width": self.width, "height": self.height, "fill": self.fill,
-                "stroke": self.stroke, "category": self.category}
+                "stroke": self.stroke, "stroke_width": self.stroke_width,
+                "category": self.category, "svg": self.svg, "extras": self.extras}
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "Master":
         return cls(id=d.get("id") or _uid(), name=d.get("name", ""), kind=d.get("kind", "rect"),
                    width=float(d.get("width", 120.0)), height=float(d.get("height", 60.0)),
                    fill=d.get("fill", "#dae8fc"), stroke=d.get("stroke", "#6c8ebf"),
-                   category=d.get("category", ""))
+                   stroke_width=float(d.get("stroke_width", 1.5)),
+                   category=d.get("category", ""), svg=d.get("svg", ""),
+                   extras=d.get("extras", {}))
 
 
 @dataclass

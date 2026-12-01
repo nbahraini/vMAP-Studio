@@ -76,6 +76,26 @@ def shape_path(kind: str, rect: QRectF) -> QPainterPath:
         top = QPainterPath()
         top.addEllipse(x, y, w, h * 0.28)
         path = body.united(top)
+    elif kind == "envelope":
+        path.addRect(rect)
+        flap = QPainterPath()
+        flap.moveTo(x, y)
+        flap.lineTo(x + w / 2, y + h * 0.55)
+        flap.lineTo(x + w, y)
+        path.addPath(flap)
+    elif kind == "note":
+        fold = min(14.0, w / 4, h / 4)
+        path.moveTo(x, y)
+        path.lineTo(x + w, y)
+        path.lineTo(x + w, y + h - fold)
+        path.lineTo(x + w - fold, y + h)
+        path.lineTo(x, y + h)
+        path.closeSubpath()
+        flap = QPainterPath()
+        flap.moveTo(x + w - fold, y + h)
+        flap.lineTo(x + w - fold, y + h - fold)
+        flap.lineTo(x + w, y + h - fold)
+        path.addPath(flap)
     elif kind == "line":
         path.moveTo(x, y + h)
         path.lineTo(x + w, y)
@@ -173,7 +193,8 @@ class ShapeItem(QGraphicsItem):
             self._handles[corner].setPos(hx, hy)
 
     def boundingRect(self) -> QRectF:
-        return QRectF(-3, -3, self.model.w + 6, self.model.h + 6)
+        label = 20.0 if (self.model.kind == "svg" and self.model.text) else 0.0
+        return QRectF(-3, -3, self.model.w + 6, self.model.h + 6 + label)
 
     def sync_from_model(self) -> None:
         self.prepareGeometryChange()
@@ -225,8 +246,13 @@ class ShapeItem(QGraphicsItem):
             font.setBold(s.bold)
             painter.setFont(font)
             painter.setPen(QPen(QColor(s.text_color)))
-            painter.drawText(rect.adjusted(6, 4, -6, -4),
-                             Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, s.text)
+            if s.kind == "svg":
+                # icon shapes carry their label underneath, like Visio network shapes
+                painter.drawText(QRectF(0, s.h + 2, s.w, 18),
+                                 Qt.AlignmentFlag.AlignCenter, s.text)
+            else:
+                painter.drawText(rect.adjusted(6, 4, -6, -4),
+                                 Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, s.text)
         if self.isSelected():
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.setPen(QPen(QColor("#2f7de1"), 1.2, Qt.PenStyle.DashLine))
@@ -662,12 +688,18 @@ class DiagramView(QGraphicsView):
         kind = self._pending_kind or (master.kind if master else "rect")
         w = master.width if master else 120.0
         h = master.height if master else 60.0
+        extras: dict = {}
+        if master is not None and master.svg:
+            kind = "svg"
+            extras["svg"] = master.svg
         shape = DiagramShape(kind=kind, x=pos.x() - w / 2, y=pos.y() - h / 2, w=w, h=h,
                              fill=master.fill if master else "#dae8fc",
                              stroke=master.stroke if master else "#6c8ebf",
+                             stroke_width=master.stroke_width if master else 1.5,
                              text="" if kind != "text" else "Text",
                              name=master.name if master else "",
                              master_id=master.id if master else None,
+                             extras=extras,
                              layer_id=self.scene().page.layers[0].id if self.scene().page.layers else None)
         self.stack.push(AddShapeCommand(self.scene(), shape))
         self.set_tool("select")

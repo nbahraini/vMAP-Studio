@@ -15,8 +15,8 @@ from PySide6.QtCore import QByteArray, QRectF, QSize, Qt
 from PySide6.QtGui import QAction, QColor, QPainter, QUndoStack
 from PySide6.QtSvg import QSvgGenerator, QSvgRenderer
 from PySide6.QtWidgets import (QColorDialog, QComboBox, QDockWidget, QFileDialog,
-                               QHBoxLayout, QInputDialog, QLabel, QListWidget,
-                               QListWidgetItem, QMainWindow, QMessageBox,
+                               QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget,
+                               QListWidgetItem, QMainWindow, QMenu, QMessageBox,
                                QPlainTextEdit, QPushButton, QSpinBox, QToolBar,
                                QVBoxLayout, QWidget)
 
@@ -35,6 +35,8 @@ class DiagramWindow(QMainWindow):
         self.ctx = ctx
         self.document = DiagramDocument()
         self.masters: list[Master] = builtin_masters()
+        self._stencil_filter = ""
+        self._load_user_masters()
         self.document.masters = list(self.masters)
         self.stack = QUndoStack(self)
         self.path: Optional[Path] = None
@@ -87,6 +89,7 @@ class DiagramWindow(QMainWindow):
             return a
 
         action(tr("New"), self.new_document)
+        action(tr("Template…"), self.new_from_template)
         action(tr("Open…"), self.open_document)
         action(tr("Save"), self.save_document, "Ctrl+S")
         toolbar.addSeparator()
@@ -150,13 +153,31 @@ class DiagramWindow(QMainWindow):
         self.snap_action.toggled.connect(self._set_snap)
         arrange.addAction(self.snap_action)
 
-        # stencil dock
+        # stencil dock: search + list + stencil engine buttons
         self.stencil_dock = QDockWidget(tr("Stencil"), self)
+        stencil_panel = QWidget()
+        stencil_layout = QVBoxLayout(stencil_panel)
+        stencil_layout.setContentsMargins(4, 4, 4, 4)
+        self.stencil_search = QLineEdit()
+        self.stencil_search.setPlaceholderText(tr("Search shapes…"))
+        self.stencil_search.textChanged.connect(self._stencil_search_changed)
+        stencil_layout.addWidget(self.stencil_search)
         self.stencil = QListWidget()
         self.stencil.itemClicked.connect(self._arm_master)
         self.stencil.itemDoubleClicked.connect(self._add_master_centered)
+        self.stencil.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.stencil.customContextMenuRequested.connect(self._stencil_menu)
+        stencil_layout.addWidget(self.stencil)
+        row = QHBoxLayout()
+        for text, slot in ((tr("＋ Shape"), lambda: self._add_selection_to_stencil()),
+                           (tr("Open…"), self._open_stencil),
+                           (tr("Save…"), self._save_stencil)):
+            button = QPushButton(text)
+            button.clicked.connect(slot)
+            row.addWidget(button)
+        stencil_layout.addLayout(row)
         self._fill_stencil()
-        self.stencil_dock.setWidget(self.stencil)
+        self.stencil_dock.setWidget(stencil_panel)
         self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.stencil_dock)
 
         # layers dock (tabbed with the stencil)
@@ -218,18 +239,135 @@ class DiagramWindow(QMainWindow):
         self._refresh_layer_box()
 
     def _fill_stencil(self) -> None:
+        needle = self._stencil_filter.strip().lower()
         self.stencil.clear()
         for category in categories(self.masters):
+            shown = [m for m in self.masters if m.category == category
+                     and (not needle or needle in m.name.lower())]
+            if not shown:
+                continue
             header = QListWidgetItem(category)
             header.setFlags(Qt.ItemFlag.NoItemFlags)
             font = header.font()
             font.setBold(True)
             header.setFont(font)
             self.stencil.addItem(header)
-            for master in (m for m in self.masters if m.category == category):
+            for master in shown:
                 item = QListWidgetItem(master.name)
                 item.setData(Qt.ItemDataRole.UserRole, master.id)
                 self.stencil.addItem(item)
+
+    # --------------------------------------------------------- stencil engine
+    def _stencil_search_changed(self, text: str) -> None:
+        self._stencil_filter = text
+        self._fill_stencil()
+
+    def _master_by_id(self, master_id: str) -> Optional[Master]:
+        return next((m for m in self.masters if m.id == master_id), None)
+
+    def _is_user_master(self, master: Master) -> bool:
+        return not master.id.startswith("builtin-")
+
+    def _add_selection_to_stencil(self, name: Optional[str] = None) -> None:
+        shape = self._selected_shape()
+        if shape is None:
+            QMessageBox.information(self, tr("Add to Stencil"),
+                                    tr("Select a shape on the canvas first."))
+            return
+        if not name:
+            name, ok = QInputDialog.getText(self, tr("Add to Stencil"), tr("Name:"),
+                                            text=shape.name or shape.text or tr("Shape"))
+            if not ok or not name.strip():
+                return
+        master = Master(name=name.strip(), kind=shape.kind, width=shape.w, height=shape.h,
+                        fill=shape.fill, stroke=shape.stroke,
+                        stroke_width=shape.stroke_width, category="My Shapes",
+                        svg=shape.extras.get("svg", "") if shape.kind == "svg" else "")
+        self.masters.append(master)
+        self.document.masters.append(master)
+        self._persist_user_masters()
+        self._fill_stencil()
+        self.statusBar().showMessage(tr("Added '{name}' to My Shapes.").format(name=master.name))
+
+    def _stencil_menu(self, pos) -> None:
+        item = self.stencil.itemAt(pos)
+        if item is None:
+            return
+        master = self._master_by_id(item.data(Qt.ItemDataRole.UserRole) or "")
+        if master is None or not self._is_user_master(master):
+            return
+        menu = QMenu(self)
+        remove = menu.addAction(tr("Remove from stencil"))
+        if menu.exec(self.stencil.mapToGlobal(pos)) == remove:
+            self.masters.remove(master)
+            if master in self.document.masters:
+                self.document.masters.remove(master)
+            self._persist_user_masters()
+            self._fill_stencil()
+
+    def _open_stencil(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, tr("Open Stencil"), "",
+            tr("Stencils (*.vssx *.vssm *.json);;All files (*)"))
+        if not path:
+            return
+        self.open_stencil_file(Path(path))
+
+    def open_stencil_file(self, path: Path) -> bool:
+        """Import a VSSX/VSSM package or a native JSON stencil."""
+        from vmap.diagram.stencils import import_vssx, load_stencil_json
+        try:
+            if path.suffix.lower() == ".json":
+                imported, report = load_stencil_json(path), []
+            else:
+                imported, report = import_vssx(path)
+        except (ValueError, OSError) as exc:
+            QMessageBox.warning(self, tr("Open Stencil"), str(exc))
+            return False
+        for master in imported:
+            if self._master_by_id(master.id) is None:
+                self.masters.append(master)
+                self.document.masters.append(master)
+        self._persist_user_masters()
+        self._fill_stencil()
+        if report:
+            box = QMessageBox(self)
+            box.setWindowTitle(tr("Stencil Import Report"))
+            box.setText(report[0])
+            box.setDetailedText("\n".join(report))
+            box.exec()
+        return True
+
+    def _save_stencil(self) -> None:
+        user = [m for m in self.masters if self._is_user_master(m)]
+        if not user:
+            QMessageBox.information(self, tr("Save Stencil"),
+                                    tr("No custom shapes yet — add one with ＋ Shape first."))
+            return
+        path, _ = QFileDialog.getSaveFileName(self, tr("Save Stencil"), "my-stencil.json",
+                                              tr("vMAP Stencil (*.json)"))
+        if not path:
+            return
+        from vmap.diagram.stencils import save_stencil_json
+        save_stencil_json(Path(path), user)
+
+    def _persist_user_masters(self) -> None:
+        if self.ctx is None:
+            return
+        import json
+        user = [m.to_dict() for m in self.masters if self._is_user_master(m)]
+        self.ctx.db.set("diagram/user_masters", json.dumps(user, ensure_ascii=False))
+
+    def _load_user_masters(self) -> None:
+        if self.ctx is None:
+            return
+        import json
+        try:
+            raw = self.ctx.db.get("diagram/user_masters")
+            if raw:
+                self.masters += [Master.from_dict(d) for d in json.loads(raw)]
+        except Exception:
+            pass  # a corrupt stencil cache must never break startup
 
     def _master(self, item: QListWidgetItem) -> Optional[Master]:
         master_id = item.data(Qt.ItemDataRole.UserRole)
@@ -511,20 +649,37 @@ class DiagramWindow(QMainWindow):
         name = self.path.name if self.path else tr("Untitled Diagram")
         self.setWindowTitle(f"{name}{' •' if dirty else ''} — {tr('Diagram')}")
 
-    def new_document(self) -> None:
-        if not self._maybe_save():
-            return
-        self.document = DiagramDocument()
-        self.document.masters = list(self.masters)
-        self.path = None
+    def _set_document(self, document: DiagramDocument, path: Optional[Path] = None) -> None:
+        self.document = document
+        self.path = path
         self.stack.clear()
         self._page_index = 0
         self._refresh_page_box()
-        self.scene = DiagramScene(self.document.pages[0], self)
-        self._attach_scene(self.scene)
-        self.view.fit_page()
+        self._reload_scene()
         self.stack.setClean()
         self._update_title()
+
+    def new_document(self) -> None:
+        if not self._maybe_save():
+            return
+        document = DiagramDocument()
+        document.masters = list(self.masters)
+        self._set_document(document)
+
+    def new_from_template(self) -> None:
+        if not self._maybe_save():
+            return
+        from vmap.diagram.templates import TEMPLATES
+        names = [n for n in TEMPLATES if n != "Blank"]
+        name, ok = QInputDialog.getItem(self, tr("New from Template"), tr("Template:"),
+                                        names, 0, False)
+        if not ok:
+            return
+        document = TEMPLATES[name]()
+        for master in self.masters:
+            if all(m.id != master.id for m in document.masters):
+                document.masters.append(master)
+        self._set_document(document)
 
     def open_document(self) -> None:
         if not self._maybe_save():
@@ -539,16 +694,7 @@ class DiagramWindow(QMainWindow):
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             QMessageBox.warning(self, tr("Open Diagram"), str(exc))
             return
-        self.document = document
-        self.path = Path(path)
-        self.stack.clear()
-        self._page_index = 0
-        self._refresh_page_box()
-        self.scene = DiagramScene(self.document.pages[0], self)
-        self._attach_scene(self.scene)
-        self.view.fit_page()
-        self.stack.setClean()
-        self._update_title()
+        self._set_document(document, Path(path))
 
     def save_document(self) -> bool:
         if self.path is None:

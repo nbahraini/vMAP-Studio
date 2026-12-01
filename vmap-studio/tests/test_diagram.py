@@ -41,10 +41,15 @@ def test_connector_endpoints_follow_shapes():
 
 def test_builtin_library_categories():
     masters = builtin_masters()
-    assert categories(masters) == ["Basic Shapes", "Flowchart"]
+    assert categories(masters) == ["Basic Shapes", "Flowchart", "BPMN", "UML", "Network", "ERD"]
     kinds = {m.kind for m in masters}
     assert {"rect", "diamond", "database", "document", "terminator"} <= kinds
     assert all(m.id for m in masters) and len({m.id for m in masters}) == len(masters)
+    import xml.etree.ElementTree as ET
+    for master in masters:
+        if master.svg:
+            ET.fromstring(master.svg)  # artwork must be valid XML
+    assert len(masters) >= 40
 
 
 @pytest.fixture
@@ -157,6 +162,95 @@ def test_svg_export_and_import(diagram_window, tmp_path):
     assert imported.kind == "svg" and imported.w == 80.0 and imported.h == 40.0
     clone = DiagramDocument.from_dict(win.document.to_dict())
     assert clone.page.shapes[-1].extras["svg"].startswith("<svg")
+
+
+def _write_vssx(path):
+    import zipfile
+    ns = 'xmlns="http://schemas.microsoft.com/office/visio/2012/main"'
+    rns = 'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"'
+    masters = (f'<Masters {ns} {rns}>'
+               '<Master ID="2" NameU="Rectangle" Name="Rectangle"><Rel r:id="rId1"/></Master>'
+               '<Master ID="5" NameU="Ellipse" Name="Ellipse"><Rel r:id="rId2"/></Master></Masters>')
+    rels = ('<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="t" Target="master1.xml"/>'
+            '<Relationship Id="rId2" Type="t" Target="master2.xml"/></Relationships>')
+    rows = "".join(f'<Row T="RelLineTo"><Cell N="X" V="{x}"/><Cell N="Y" V="{y}"/></Row>'
+                   for x, y in ((1, 0), (1, 1), (0, 1), (0, 0)))
+    master1 = (f'<MasterContents {ns}><Shape ID="1" Type="Shape">'
+               '<Cell N="Width" V="1.5"/><Cell N="Height" V="0.75"/>'
+               '<Cell N="FillForegnd" V="#FF8800"/><Cell N="LineColor" V="#003366"/>'
+               f'<Section N="Geometry">{rows}</Section><Text>Box</Text>'
+               '</Shape></MasterContents>')
+    master2 = (f'<MasterContents {ns}><Shape ID="2" Type="Shape">'
+               '<Cell N="Width" V="1"/><Cell N="Height" V="1"/>'
+               '<Section N="Geometry"><Row T="EllipseTo"><Cell N="X" V="1"/>'
+               '<Cell N="Y" V="0.5"/></Row></Section></Shape></MasterContents>')
+    with zipfile.ZipFile(path, "w") as package:
+        package.writestr("[Content_Types].xml", "<Types/>")
+        package.writestr("visio/masters/masters.xml", masters)
+        package.writestr("visio/masters/_rels/masters.xml.rels", rels)
+        package.writestr("visio/masters/master1.xml", master1)
+        package.writestr("visio/masters/master2.xml", master2)
+
+
+def test_vssx_import(tmp_path):
+    from vmap.diagram.stencils import import_vssx
+    path = tmp_path / "acme-shapes.vssx"
+    _write_vssx(path)
+    masters, report = import_vssx(path)
+    assert len(masters) == 2
+    rect, ellipse = masters
+    assert rect.name == "Rectangle" and rect.kind == "rect"
+    assert rect.width == pytest.approx(108.0) and rect.height == pytest.approx(54.0)  # inches -> points
+    assert rect.fill == "#FF8800" and rect.stroke == "#003366"
+    assert rect.category == "acme-shapes"
+    assert rect.extras["visio_master_xml"].startswith("<MasterContents")
+    assert rect.extras["visio_text"] == "Box"
+    assert ellipse.kind == "ellipse"
+    assert report and "Imported 2" in report[0]
+
+
+def test_templates_build_documents():
+    from vmap.diagram.templates import TEMPLATES
+    flow = TEMPLATES["Flowchart"]()
+    assert len(flow.page.shapes) >= 6 and len(flow.page.connectors) >= 5
+    network = TEMPLATES["Network Diagram"]()
+    assert network.page.shapes and all(s.kind == "svg" for s in network.page.shapes)
+    assert len(TEMPLATES["Organization Chart"]().page.shapes) == 10
+    roundtrip = DiagramDocument.from_dict(TEMPLATES["UML Class Diagram"]().to_dict())
+    assert len(roundtrip.page.shapes) == 3
+
+
+class _FakeDB:
+    def __init__(self):
+        self.store = {}
+
+    def get(self, key, default=None):
+        return self.store.get(key, default)
+
+    def set(self, key, value):
+        self.store[key] = value
+
+
+class _FakeCtx:
+    def __init__(self):
+        self.db = _FakeDB()
+
+
+def test_custom_stencil_persists(qapp, tmp_path):
+    from vmap.diagram.window import DiagramWindow
+    ctx = _FakeCtx()
+    win = DiagramWindow(ctx=ctx)
+    shape = _place(win, "Process", 300, 300)
+    win.scene.shape_items[shape.id].setSelected(True)
+    win._add_selection_to_stencil(name="My Widget")
+    assert any(m.category == "My Shapes" and m.name == "My Widget" for m in win.masters)
+    win.stack.setClean()
+    win.close()
+    win2 = DiagramWindow(ctx=ctx)
+    assert any(m.name == "My Widget" for m in win2.masters)
+    win2.stack.setClean()
+    win2.close()
 
 
 def test_window_save_and_reopen(diagram_window, tmp_path):
