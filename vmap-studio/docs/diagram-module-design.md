@@ -146,7 +146,15 @@ LineWeight are stored in inches despite their PT display unit; connector
 TxtPin/TxtWidth) or renderers collapse them to the origin. Known limit:
 libvisio does not draw LineEndArrow arrowheads (the cells are written
 per spec; Visio itself honours them).
-Phase 5 — legacy VSD via the LibreOffice/libvisio adapter.
+Phase 5 ✅ — legacy VSD via the LibreOffice adapter: soffice converts
+VSD -> ODG and a native ODG reader (vmap/diagram/odg.py) maps pages,
+shapes, glued connectors, text and styles into the model. The reader
+handles real converter output: shape text recovered from group text
+frames, draw:path routings become free connectors with preserved
+endpoints, outline/fill polygon duplicates are removed. Verified
+end-to-end on a real Visio binary file (Apache POI test corpus) and on
+LibreOffice's own ODG output. Fidelity is bounded by the converter and
+the import report says so, naming the LibreOffice version used.
 Phase 6 — data linking (CSV/XLSX/SQLite), data graphics, containers,
 groups v2, shape protection.
 Phase 7 — engineering libraries (rack, SAN, electrical, floor plan),

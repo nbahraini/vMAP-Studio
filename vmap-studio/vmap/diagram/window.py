@@ -687,11 +687,16 @@ class DiagramWindow(QMainWindow):
             return
         path, _ = QFileDialog.getOpenFileName(
             self, tr("Open Diagram"), "",
-            tr("Diagrams (*.vdiag.json *.json *.vsdx);;Visio Drawing (*.vsdx)"))
+            tr("Diagrams (*.vdiag.json *.json *.vsdx *.vsd *.vsdm);;"
+               "Visio Drawing (*.vsdx);;Legacy Visio (*.vsd *.vsdm)"))
         if not path:
             return
-        if Path(path).suffix.lower() == ".vsdx":
+        suffix = Path(path).suffix.lower()
+        if suffix == ".vsdx":
             self.open_vsdx_file(Path(path))
+            return
+        if suffix in (".vsd", ".vsdm"):
+            self.open_vsd_file(Path(path))
             return
         try:
             data = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -724,6 +729,20 @@ class DiagramWindow(QMainWindow):
                 document.masters.append(master)
         self._set_document(document)  # native path stays None: Save writes .vdiag.json
         self._show_report(tr("VSDX Import Report"), report)
+        return True
+
+    def open_vsd_file(self, path: Path) -> bool:
+        from vmap.diagram.vsd import import_vsd
+        try:
+            document, report = import_vsd(path)
+        except ValueError as exc:
+            QMessageBox.warning(self, tr("Open Legacy Visio"), str(exc))
+            return False
+        for master in self.masters:
+            if all(m.id != master.id for m in document.masters):
+                document.masters.append(master)
+        self._set_document(document)
+        self._show_report(tr("Legacy VSD Import Report"), report)
         return True
 
     def export_vsdx_file(self, path: Optional[Path] = None) -> bool:

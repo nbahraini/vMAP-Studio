@@ -355,6 +355,73 @@ def test_vsdx_import_foreign_file(tmp_path):
     assert "Imported 1 page" in report[0]
 
 
+def _write_odg(path):
+    import zipfile
+    office = 'xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"'
+    draw = 'xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"'
+    svg = 'xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0"'
+    style = 'xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"'
+    text = 'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"'
+    fo = 'xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0"'
+    content = f'''<office:document-content {office} {draw} {svg} {style} {text} {fo}>
+<office:automatic-styles>
+<style:style style:name="gr1" style:family="graphic">
+<style:graphic-properties draw:fill="solid" draw:fill-color="#FF8800"
+ svg:stroke-color="#003366" svg:stroke-width="0.05cm"/>
+</style:style>
+<style:style style:name="pa1" style:family="paragraph">
+<style:text-properties fo:font-size="12pt" fo:font-weight="bold"/>
+</style:style>
+<style:page-layout style:name="pm1"><style:page-layout-properties
+ fo:page-width="29.7cm" fo:page-height="21cm"/></style:page-layout>
+</office:automatic-styles>
+<office:styles>
+<style:master-page style:name="Default" style:page-layout-name="pm1"/>
+</office:styles>
+<office:body><office:drawing>
+<draw:page draw:name="Page1" draw:master-page-name="Default">
+<draw:rect xml:id="s1" draw:style-name="gr1" svg:x="1cm" svg:y="1cm"
+ svg:width="4cm" svg:height="2cm"><text:p text:style-name="pa1">Box One</text:p></draw:rect>
+<draw:ellipse xml:id="s2" draw:style-name="gr1" svg:x="8cm" svg:y="1cm"
+ svg:width="3cm" svg:height="3cm"><text:p>Oval</text:p></draw:ellipse>
+<draw:connector draw:start-shape="s1" draw:end-shape="s2" draw:type="line"/>
+<draw:line svg:x1="2cm" svg:y1="6cm" svg:x2="9cm" svg:y2="6cm"/>
+</draw:page>
+</office:drawing></office:body></office:document-content>'''
+    with zipfile.ZipFile(path, "w") as package:
+        package.writestr("mimetype", "application/vnd.oasis.opendocument.graphics")
+        package.writestr("content.xml", content)
+
+
+def test_odg_import(tmp_path):
+    from vmap.diagram.odg import import_odg
+    path = tmp_path / "legacy.odg"
+    _write_odg(path)
+    doc, report = import_odg(path)
+    page = doc.page
+    assert abs(page.width - 841.9) < 1 and abs(page.height - 595.3) < 1
+    assert len(page.shapes) == 2
+    rect = next(s for s in page.shapes if s.text == "Box One")
+    assert rect.kind == "rect" and rect.fill == "#FF8800" and rect.stroke == "#003366"
+    assert abs(rect.x - 28.35) < 0.1 and abs(rect.w - 113.4) < 0.1
+    assert rect.bold is True and rect.font_size == 12.0
+    oval = next(s for s in page.shapes if s.text == "Oval")
+    assert oval.kind == "ellipse"
+    glued = [c for c in page.connectors if c.source_id]
+    free = [c for c in page.connectors if not c.source_id]
+    assert len(glued) == 1 and len(free) == 1
+    assert {glued[0].source_id, glued[0].target_id} == {rect.id, oval.id}
+    assert glued[0].kind == "straight"
+    assert "Imported 1 page" in report[0]
+
+
+def test_vsd_adapter_requires_libreoffice(monkeypatch):
+    import vmap.diagram.vsd as vsd
+    monkeypatch.setattr(vsd, "libreoffice_path", lambda: None)
+    with pytest.raises(ValueError, match="LibreOffice"):
+        vsd.import_vsd("anything.vsd")
+
+
 def test_window_save_and_reopen(diagram_window, tmp_path):
     from PySide6.QtCore import QPointF
     win = diagram_window
