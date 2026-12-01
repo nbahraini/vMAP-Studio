@@ -11,9 +11,11 @@ from typing import Callable, Optional
 
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import (QBrush, QColor, QFont, QPainter, QPainterPath,
-                           QPainterPathStroker, QPen, QUndoCommand, QUndoStack)
+                           QPainterPathStroker, QPen, QTextCursor, QTransform,
+                           QUndoCommand, QUndoStack)
+from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (QGraphicsItem, QGraphicsPathItem, QGraphicsRectItem,
-                               QGraphicsScene, QGraphicsView, QInputDialog)
+                               QGraphicsScene, QGraphicsTextItem, QGraphicsView)
 
 from vmap.diagram.model import (Connector, DiagramPage, DiagramShape, Master)
 from vmap.i18n import tr
@@ -140,6 +142,9 @@ class ShapeItem(QGraphicsItem):
     def __init__(self, shape: DiagramShape) -> None:
         super().__init__()
         self.model = shape
+        self.editing = False
+        self._layer_locked = False
+        self._svg_cache: tuple[int, Optional[QSvgRenderer]] = (0, None)
         self.setPos(shape.x, shape.y)
         self.setFlags(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable
                       | QGraphicsItem.GraphicsItemFlag.ItemIsMovable
@@ -149,6 +154,17 @@ class ShapeItem(QGraphicsItem):
         for handle in self._handles.values():
             handle.setVisible(False)
         self._place_handles()
+        self.sync_from_model()
+
+    def svg_renderer(self) -> Optional[QSvgRenderer]:
+        source = self.model.extras.get("svg", "")
+        if not source:
+            return None
+        key = hash(source)
+        if self._svg_cache[0] != key:
+            renderer = QSvgRenderer(source.encode("utf-8"))
+            self._svg_cache = (key, renderer if renderer.isValid() else None)
+        return self._svg_cache[1]
 
     def _place_handles(self) -> None:
         w, h = self.model.w, self.model.h
@@ -162,14 +178,28 @@ class ShapeItem(QGraphicsItem):
     def sync_from_model(self) -> None:
         self.prepareGeometryChange()
         self.setPos(self.model.x, self.model.y)
-        self.setVisible(self.model.visible)
+        self.setTransformOriginPoint(self.model.w / 2.0, self.model.h / 2.0)
+        self.setRotation(self.model.rotation)
+        transform = QTransform()
+        if self.model.flip_h:
+            transform.scale(-1.0, 1.0)
+        if self.model.flip_v:
+            transform.scale(1.0, -1.0)
+        self.setTransform(transform)
         self._place_handles()
         self.update()
 
     def itemChange(self, change, value):
         if change == QGraphicsItem.GraphicsItemChange.ItemSelectedHasChanged:
+            locked = self.model.locked or self._layer_locked
             for handle in self._handles.values():
-                handle.setVisible(bool(value) and not self.model.locked)
+                handle.setVisible(bool(value) and not locked)
+        if change == QGraphicsItem.GraphicsItemChange.ItemPositionChange:
+            scene = self.scene()
+            if (scene is not None and getattr(scene, "snap_enabled", False)
+                    and scene.mouseGrabberItem() is self):
+                return QPointF(round(value.x() / GRID) * GRID,
+                               round(value.y() / GRID) * GRID)
         if change == QGraphicsItem.GraphicsItemChange.ItemPositionHasChanged:
             self.model.x, self.model.y = value.x(), value.y()
             scene = self.scene()
@@ -180,13 +210,16 @@ class ShapeItem(QGraphicsItem):
     def paint(self, painter: QPainter, option, widget=None) -> None:
         s = self.model
         rect = QRectF(0, 0, s.w, s.h)
-        path = shape_path(s.kind, rect)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        if s.kind != "text":
+        if s.kind == "svg":
+            renderer = self.svg_renderer()
+            if renderer is not None:
+                renderer.render(painter, rect)
+        elif s.kind != "text":
             painter.setBrush(QBrush(QColor(s.fill)))
             painter.setPen(QPen(QColor(s.stroke), s.stroke_width))
-            painter.drawPath(path)
-        if s.text:
+            painter.drawPath(shape_path(s.kind, rect))
+        if s.text and not self.editing:
             font = QFont()
             font.setPointSizeF(s.font_size)
             font.setBold(s.bold)
@@ -381,10 +414,41 @@ class SetShapeStyleCommand(_SceneCommand):
 
 
 # ---------------------------------------------------------------- scene
+class _TextEditItem(QGraphicsTextItem):
+    """In-canvas text editor: commits on focus-out, cancels on Escape."""
+
+    def __init__(self, text: str) -> None:
+        super().__init__(text)
+        self.on_commit: Optional[Callable[[str], None]] = None
+        self.on_cancel: Optional[Callable[[], None]] = None
+        self._done = False
+
+    def finish(self, commit: bool) -> None:
+        if self._done:
+            return
+        self._done = True
+        if commit and self.on_commit is not None:
+            self.on_commit(self.toPlainText())
+        elif not commit and self.on_cancel is not None:
+            self.on_cancel()
+
+    def focusOutEvent(self, event) -> None:
+        super().focusOutEvent(event)
+        self.finish(True)
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key.Key_Escape:
+            self.finish(False)
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
 class DiagramScene(QGraphicsScene):
     def __init__(self, page: DiagramPage, parent=None) -> None:
         super().__init__(parent)
         self.page = page
+        self.snap_enabled = True
         self.shape_items: dict[str, ShapeItem] = {}
         self.connector_items: dict[str, ConnectorItem] = {}
         self.on_geometry_committed: Optional[Callable] = None
@@ -395,18 +459,25 @@ class DiagramScene(QGraphicsScene):
             self._make_item(shape)
         for connector in page.connectors:
             self._make_connector_item(connector)
+        self.apply_layers()
         self.refresh_connectors()
 
     # -- model <-> item synchronisation
     def _make_item(self, shape: DiagramShape) -> ShapeItem:
         item = ShapeItem(shape)
-        layer = self.page.layer(shape.layer_id)
-        if layer is not None:
-            item.setVisible(shape.visible and layer.visible)
-            item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsMovable, not layer.locked)
         self.addItem(item)
         self.shape_items[shape.id] = item
         return item
+
+    def apply_layers(self) -> None:
+        """Push layer visibility/lock state into the shape items."""
+        for item in self.shape_items.values():
+            layer = self.page.layer(item.model.layer_id)
+            item.setVisible(item.model.visible and (layer.visible if layer else True))
+            locked = item.model.locked or (layer.locked if layer else False)
+            item._layer_locked = bool(layer and layer.locked)
+            item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsMovable, not locked)
+        self.refresh_connectors()
 
     def _make_connector_item(self, connector: Connector) -> ConnectorItem:
         item = ConnectorItem(connector, self.page)
@@ -419,6 +490,7 @@ class DiagramScene(QGraphicsScene):
         if shape not in self.page.shapes:
             self.page.shapes.append(shape)
         self._make_item(shape)
+        self.apply_layers()
         self._changed()
 
     def remove_shape(self, shape: DiagramShape, cascade: bool = True) -> None:
@@ -499,6 +571,8 @@ class DiagramView(QGraphicsView):
         self._pending_kind: Optional[str] = None
         self._connector_source: Optional[DiagramShape] = None
         self.connector_kind = "straight"
+        self._editor: Optional[_TextEditItem] = None
+        self._editor_item: Optional[ShapeItem] = None
         self._press_positions: dict[str, tuple[float, float]] = {}
         self.setRenderHint(QPainter.RenderHint.Antialiasing)
         self.setDragMode(QGraphicsView.DragMode.RubberBandDrag)
@@ -630,16 +704,122 @@ class DiagramView(QGraphicsView):
             self.delete_selection()
             event.accept()
             return
+        if event.key() in (Qt.Key.Key_F2, Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            selected = [i for i in self.scene().selectedItems() if isinstance(i, ShapeItem)]
+            if len(selected) == 1 and self._editor is None:
+                self.start_text_edit(selected[0])
+                event.accept()
+                return
         super().keyPressEvent(event)
+
+    # -- inline text editing
+    def start_text_edit(self, item: ShapeItem) -> None:
+        self.finish_text_edit()
+        scene = self.scene()
+        shape = item.model
+        item.editing = True
+        item.update()
+        editor = _TextEditItem(shape.text)
+        font = QFont()
+        font.setPointSizeF(shape.font_size)
+        font.setBold(shape.bold)
+        editor.setFont(font)
+        editor.setDefaultTextColor(QColor(shape.text_color))
+        editor.setTextWidth(max(20.0, shape.w - 12))
+        editor.setPos(item.pos() + QPointF(6, 4))
+        editor.setTextInteractionFlags(Qt.TextInteractionFlag.TextEditorInteraction)
+        editor.setZValue(20)
+        scene.addItem(editor)
+        self._editor = editor
+        self._editor_item = item
+
+        def commit(text: str, _item=item, _editor=editor) -> None:
+            self._teardown_editor(_item, _editor)
+            if text != _item.model.text:
+                self.stack.push(SetShapeTextCommand(scene, _item.model, text))
+
+        def cancel(_item=item, _editor=editor) -> None:
+            self._teardown_editor(_item, _editor)
+
+        editor.on_commit = commit
+        editor.on_cancel = cancel
+        editor.setFocus()
+        cursor = editor.textCursor()
+        cursor.select(QTextCursor.SelectionType.Document)
+        editor.setTextCursor(cursor)
+
+    def _teardown_editor(self, item: ShapeItem, editor: _TextEditItem) -> None:
+        if getattr(self, "_editor", None) is editor:
+            self._editor = None
+            self._editor_item = None
+        item.editing = False
+        item.update()
+        scene = self.scene()
+        if scene is not None and editor.scene() is scene:
+            scene.removeItem(editor)
+
+    def finish_text_edit(self) -> None:
+        editor = getattr(self, "_editor", None)
+        if editor is not None:
+            editor.finish(True)
+
+    # -- arrangement
+    def align_selection(self, mode: str) -> None:
+        shapes = self.selected_shapes()
+        if len(shapes) < 2:
+            return
+        min_x = min(s.x for s in shapes)
+        max_x = max(s.x + s.w for s in shapes)
+        min_y = min(s.y for s in shapes)
+        max_y = max(s.y + s.h for s in shapes)
+        center_x, center_y = (min_x + max_x) / 2.0, (min_y + max_y) / 2.0
+        moves = []
+        for s in shapes:
+            nx, ny = s.x, s.y
+            if mode == "left":
+                nx = min_x
+            elif mode == "right":
+                nx = max_x - s.w
+            elif mode == "hcenter":
+                nx = center_x - s.w / 2.0
+            elif mode == "top":
+                ny = min_y
+            elif mode == "bottom":
+                ny = max_y - s.h
+            elif mode == "middle":
+                ny = center_y - s.h / 2.0
+            if (nx, ny) != (s.x, s.y):
+                moves.append((s, (s.x, s.y), (nx, ny)))
+        if moves:
+            self.stack.push(MoveShapesCommand(self.scene(), moves))
+
+    def distribute_selection(self, axis: str) -> None:
+        shapes = self.selected_shapes()
+        if len(shapes) < 3:
+            return
+        if axis == "h":
+            shapes.sort(key=lambda s: s.x + s.w / 2.0)
+            first = shapes[0].x + shapes[0].w / 2.0
+            last = shapes[-1].x + shapes[-1].w / 2.0
+            step = (last - first) / (len(shapes) - 1)
+            moves = [(s, (s.x, s.y), (first + i * step - s.w / 2.0, s.y))
+                     for i, s in enumerate(shapes) if 0 < i < len(shapes) - 1]
+        else:
+            shapes.sort(key=lambda s: s.y + s.h / 2.0)
+            first = shapes[0].y + shapes[0].h / 2.0
+            last = shapes[-1].y + shapes[-1].h / 2.0
+            step = (last - first) / (len(shapes) - 1)
+            moves = [(s, (s.x, s.y), (s.x, first + i * step - s.h / 2.0))
+                     for i, s in enumerate(shapes) if 0 < i < len(shapes) - 1]
+        moves = [m for m in moves if m[1] != m[2]]
+        if moves:
+            self.stack.push(MoveShapesCommand(self.scene(), moves))
 
     def mouseDoubleClickEvent(self, event) -> None:
         scene_pos = self.mapToScene(event.pos())
         item = next((i for i in self.scene().items(scene_pos) if isinstance(i, ShapeItem)), None)
         if item is not None:
-            text, ok = QInputDialog.getMultiLineText(self, tr("Edit Text"), tr("Text:"),
-                                                     item.model.text)
-            if ok and text != item.model.text:
-                self.stack.push(SetShapeTextCommand(self.scene(), item.model, text))
+            self.start_text_edit(item)
             event.accept()
             return
         super().mouseDoubleClickEvent(event)

@@ -124,9 +124,11 @@ import, PNG/JPEG/PDF export via the existing render pipeline.
 Phase 1 ✅ — document model, canvas window, basic shapes, connectors,
 layers/masters in the model, native `.vdiag.json` save/load, undo/redo.
 Gate: test suite green, window verified visually.
-Phase 2 — editing depth: inline rich text, resize/rotate handles v2,
-right-angle + curved connectors, alignment/distribute, snap/guides,
-layers UI, SVG import/export.
+Phase 2 ✅ — editing depth: inline text editing on canvas (double-click
+or F2), grid snap while dragging, rotation/flip rendering + controls,
+alignment/distribute, layers UI (add/rename/delete/show/lock/assign),
+SVG page export and SVG import as a native vector shape. (Plain-text
+inline editing only; rich-text runs arrive with the Phase 6 text work.)
 Phase 3 — stencil/template engine: custom stencils, VSSX import,
 template gallery, more built-in libraries (BPMN, UML, network, ERD).
 Phase 4 — VSDX import/export + compatibility report + round-trip tests.

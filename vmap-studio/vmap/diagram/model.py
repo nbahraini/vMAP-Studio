@@ -16,7 +16,7 @@ SCHEMA = 1
 
 SHAPE_KINDS = ("rect", "rounded_rect", "ellipse", "diamond", "parallelogram",
                "terminator", "hexagon", "triangle", "document", "database",
-               "text", "line")
+               "text", "line", "svg")
 CONNECTOR_KINDS = ("straight", "right_angle", "curved")
 
 # A4 portrait in points; pages default to A4 landscape.

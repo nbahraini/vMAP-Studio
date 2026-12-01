@@ -86,6 +86,79 @@ def test_window_places_shape_and_connects(diagram_window, qapp):
     assert len(page.shapes) == 1
 
 
+def _place(win, name, x, y):
+    from PySide6.QtCore import QPointF
+    master = next(m for m in win.masters if m.name == name)
+    win.view.set_tool("shape", master=master)
+    win.view._place_shape(QPointF(x, y))
+    return win.scene.page.shapes[-1]
+
+
+def test_align_and_distribute(diagram_window):
+    win = diagram_window
+    a = _place(win, "Process", 100, 100)
+    b = _place(win, "Process", 300, 160)
+    c = _place(win, "Process", 520, 130)
+    for item in win.scene.shape_items.values():
+        item.setSelected(True)
+    win.view.align_selection("left")
+    assert a.x == b.x == c.x == min(s.x for s in (a, b, c))
+    win.view.align_selection("top")
+    assert a.y == b.y == c.y
+    # spread them unevenly, then distribute horizontally by centres
+    a.x, b.x, c.x = 0.0, 130.0, 600.0
+    win.view.distribute_selection("h")
+    centres = sorted(s.x + s.w / 2 for s in (a, b, c))
+    gaps = [centres[i + 1] - centres[i] for i in range(2)]
+    assert abs(gaps[0] - gaps[1]) < 0.01
+    win.stack.undo()
+    win.stack.undo()
+    win.stack.undo()
+
+
+def test_layers_hide_lock_and_assign(diagram_window):
+    win = diagram_window
+    shape = _place(win, "Process", 200, 200)
+    item = win.scene.shape_items[shape.id]
+    assert item.isVisible()
+    win._add_layer()
+    assert len(win.scene.page.layers) == 2
+    layer2 = win.scene.page.layers[1]
+    win.layers_list.setCurrentRow(1)
+    win._assign_selected_to_layer()
+    assert shape.layer_id == layer2.id
+    layer2.visible = False
+    win.scene.apply_layers()
+    assert not item.isVisible()
+    layer2.visible = True
+    layer2.locked = True
+    win.scene.apply_layers()
+    from PySide6.QtWidgets import QGraphicsItem
+    assert not item.flags() & QGraphicsItem.GraphicsItemFlag.ItemIsMovable
+    win._delete_layer()
+    assert len(win.scene.page.layers) == 1
+    assert shape.layer_id == win.scene.page.layers[0].id
+
+
+def test_svg_export_and_import(diagram_window, tmp_path):
+    win = diagram_window
+    shape = _place(win, "Process", 240, 200)
+    shape.text = "Exported"
+    out = tmp_path / "page.svg"
+    assert win.export_svg(out)
+    text = out.read_text(encoding="utf-8")
+    assert "<svg" in text and "Exported" in text
+
+    source = tmp_path / "icon.svg"
+    source.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40">'
+                      '<rect width="80" height="40" fill="#ff0000"/></svg>', encoding="utf-8")
+    assert win.import_svg(source)
+    imported = win.scene.page.shapes[-1]
+    assert imported.kind == "svg" and imported.w == 80.0 and imported.h == 40.0
+    clone = DiagramDocument.from_dict(win.document.to_dict())
+    assert clone.page.shapes[-1].extras["svg"].startswith("<svg")
+
+
 def test_window_save_and_reopen(diagram_window, tmp_path):
     from PySide6.QtCore import QPointF
     win = diagram_window

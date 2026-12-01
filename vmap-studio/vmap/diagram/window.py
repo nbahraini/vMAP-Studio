@@ -11,12 +11,14 @@ import json
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QAction, QColor, QUndoStack
+from PySide6.QtCore import QByteArray, QRectF, QSize, Qt
+from PySide6.QtGui import QAction, QColor, QPainter, QUndoStack
+from PySide6.QtSvg import QSvgGenerator, QSvgRenderer
 from PySide6.QtWidgets import (QColorDialog, QComboBox, QDockWidget, QFileDialog,
-                               QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
-                               QMainWindow, QMessageBox, QPlainTextEdit, QPushButton,
-                               QSpinBox, QToolBar, QVBoxLayout, QWidget)
+                               QHBoxLayout, QInputDialog, QLabel, QListWidget,
+                               QListWidgetItem, QMainWindow, QMessageBox,
+                               QPlainTextEdit, QPushButton, QSpinBox, QToolBar,
+                               QVBoxLayout, QWidget)
 
 from vmap.diagram.library import builtin_masters, categories
 from vmap.diagram.model import DiagramDocument, DiagramPage, Master
@@ -37,6 +39,7 @@ class DiagramWindow(QMainWindow):
         self.stack = QUndoStack(self)
         self.path: Optional[Path] = None
         self._page_index = 0
+        self._snap_enabled = True
         self.scene = DiagramScene(self.document.pages[0], self)
         self.view = DiagramView(self.scene, self.stack, self)
         self._attach_scene(self.scene, initial=True)
@@ -56,9 +59,18 @@ class DiagramWindow(QMainWindow):
         """Wire a (new) scene into the view with all callbacks."""
         scene.on_changed = self._on_scene_changed
         scene.on_geometry_committed = self.view._on_geometry_committed
+        scene.snap_enabled = self._snap_enabled
         scene.selectionChanged.connect(self._sync_properties)
         if not initial:
             self.view.setScene(scene)
+        if hasattr(self, "layers_list"):
+            self._refresh_layers()
+            self._refresh_layer_box()
+
+    def _reload_scene(self) -> None:
+        self.scene = DiagramScene(self.document.pages[self._page_index], self)
+        self._attach_scene(self.scene)
+        self.view.fit_page()
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self) -> None:
@@ -98,6 +110,9 @@ class DiagramWindow(QMainWindow):
         action(tr("Fit Page"), self.view.fit_page)
         action(tr("100%"), lambda: self.view.set_zoom(1.0))
         toolbar.addSeparator()
+        action(tr("Export SVG…"), lambda: self.export_svg())
+        action(tr("Import SVG…"), lambda: self.import_svg())
+        toolbar.addSeparator()
         toolbar.addWidget(QLabel(tr("Page:")))
         self.page_box = QComboBox()
         self.page_box.currentIndexChanged.connect(self._switch_page)
@@ -105,14 +120,51 @@ class DiagramWindow(QMainWindow):
         action(tr("+ Page"), self.add_page)
         self._refresh_page_box()
 
+        arrange = QToolBar(tr("Arrange"), self)
+        self.addToolBarBreak()
+        self.addToolBar(arrange)
+
+        def arrange_action(text, slot):
+            a = QAction(text, self)
+            a.triggered.connect(slot)
+            arrange.addAction(a)
+            return a
+
+        arrange_action(tr("Align Left"), lambda: self.view.align_selection("left"))
+        arrange_action(tr("Center"), lambda: self.view.align_selection("hcenter"))
+        arrange_action(tr("Align Right"), lambda: self.view.align_selection("right"))
+        arrange_action(tr("Align Top"), lambda: self.view.align_selection("top"))
+        arrange_action(tr("Middle"), lambda: self.view.align_selection("middle"))
+        arrange_action(tr("Align Bottom"), lambda: self.view.align_selection("bottom"))
+        arrange.addSeparator()
+        arrange_action(tr("Distribute ↔"), lambda: self.view.distribute_selection("h"))
+        arrange_action(tr("Distribute ↕"), lambda: self.view.distribute_selection("v"))
+        arrange.addSeparator()
+        arrange_action(tr("Rotate 90°"), self._rotate_selected)
+        arrange_action(tr("Flip ↔"), lambda: self._flip_selected("flip_h"))
+        arrange_action(tr("Flip ↕"), lambda: self._flip_selected("flip_v"))
+        arrange.addSeparator()
+        self.snap_action = QAction(tr("Snap to Grid"), self)
+        self.snap_action.setCheckable(True)
+        self.snap_action.setChecked(True)
+        self.snap_action.toggled.connect(self._set_snap)
+        arrange.addAction(self.snap_action)
+
         # stencil dock
-        dock = QDockWidget(tr("Stencil"), self)
+        self.stencil_dock = QDockWidget(tr("Stencil"), self)
         self.stencil = QListWidget()
         self.stencil.itemClicked.connect(self._arm_master)
         self.stencil.itemDoubleClicked.connect(self._add_master_centered)
         self._fill_stencil()
-        dock.setWidget(self.stencil)
-        self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, dock)
+        self.stencil_dock.setWidget(self.stencil)
+        self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.stencil_dock)
+
+        # layers dock (tabbed with the stencil)
+        self.layers_dock = QDockWidget(tr("Layers"), self)
+        self.layers_dock.setWidget(self._build_layers_panel())
+        self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.layers_dock)
+        self.tabifyDockWidget(self.stencil_dock, self.layers_dock)
+        self.stencil_dock.raise_()
 
         # properties dock
         dock = QDockWidget(tr("Properties"), self)
@@ -142,11 +194,28 @@ class DiagramWindow(QMainWindow):
             lambda v: self._apply_style("font_size", float(v)))
         row.addWidget(self.font_spin)
         layout.addLayout(row)
+        row = QHBoxLayout()
+        row.addWidget(QLabel(tr("Rotation")))
+        self.rotation_spin = QSpinBox()
+        self.rotation_spin.setRange(0, 359)
+        self.rotation_spin.setSuffix("°")
+        self.rotation_spin.valueChanged.connect(
+            lambda v: self._apply_style("rotation", float(v)))
+        row.addWidget(self.rotation_spin)
+        layout.addLayout(row)
+        row = QHBoxLayout()
+        row.addWidget(QLabel(tr("Layer")))
+        self.layer_box = QComboBox()
+        self.layer_box.currentIndexChanged.connect(self._layer_box_changed)
+        row.addWidget(self.layer_box)
+        layout.addLayout(row)
         layout.addStretch(1)
         dock.setWidget(panel)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
 
         self.statusBar().showMessage(tr("Select a shape in the stencil, then click the canvas."))
+        self._refresh_layers()
+        self._refresh_layer_box()
 
     def _fill_stencil(self) -> None:
         self.stencil.clear()
@@ -181,6 +250,191 @@ class DiagramWindow(QMainWindow):
         self.view.set_tool("shape", master=master)
         self.view._place_shape(QPointF(page.width / 2, page.height / 2))
 
+    # ---------------------------------------------------------------- layers
+    def _build_layers_panel(self) -> QWidget:
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(4, 4, 4, 4)
+        self.layers_list = QListWidget()
+        self.layers_list.itemChanged.connect(self._layer_item_changed)
+        layout.addWidget(self.layers_list)
+        row = QHBoxLayout()
+        for text, slot in ((tr("Add"), self._add_layer), (tr("Rename"), self._rename_layer),
+                           (tr("Delete"), self._delete_layer), (tr("Lock"), self._toggle_layer_lock)):
+            button = QPushButton(text)
+            button.clicked.connect(slot)
+            row.addWidget(button)
+        layout.addLayout(row)
+        assign = QPushButton(tr("Assign Selected Shapes to Layer"))
+        assign.clicked.connect(self._assign_selected_to_layer)
+        layout.addWidget(assign)
+        note = QLabel(tr("Tick = layer visible. Lock prevents moving its shapes."))
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        return panel
+
+    def _refresh_layers(self) -> None:
+        if not hasattr(self, "layers_list"):
+            return
+        self.layers_list.blockSignals(True)
+        self.layers_list.clear()
+        for layer in self.scene.page.layers:
+            item = QListWidgetItem(layer.name)
+            item.setData(Qt.ItemDataRole.UserRole, layer.id)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Checked if layer.visible else Qt.CheckState.Unchecked)
+            if layer.locked:
+                item.setText(f"{layer.name} 🔒")
+            self.layers_list.addItem(item)
+        self.layers_list.blockSignals(False)
+
+    def _current_layer(self):
+        item = self.layers_list.currentItem() if hasattr(self, "layers_list") else None
+        if item is None:
+            return None
+        return self.scene.page.layer(item.data(Qt.ItemDataRole.UserRole))
+
+    def _layer_item_changed(self, item: QListWidgetItem) -> None:
+        layer = self.scene.page.layer(item.data(Qt.ItemDataRole.UserRole))
+        if layer is not None:
+            layer.visible = item.checkState() == Qt.CheckState.Checked
+            self.scene.apply_layers()
+            self._on_scene_changed()
+
+    def _add_layer(self) -> None:
+        from vmap.diagram.model import Layer
+        page = self.scene.page
+        page.layers.append(Layer(name=tr("Layer {n}").format(n=len(page.layers) + 1)))
+        self._refresh_layers()
+        self._refresh_layer_box()
+        self._on_scene_changed()
+
+    def _rename_layer(self) -> None:
+        layer = self._current_layer()
+        if layer is None:
+            return
+        name, ok = QInputDialog.getText(self, tr("Rename Layer"), tr("Name:"), text=layer.name)
+        if ok and name.strip():
+            layer.name = name.strip()
+            self._refresh_layers()
+            self._refresh_layer_box()
+            self._on_scene_changed()
+
+    def _delete_layer(self) -> None:
+        page = self.scene.page
+        layer = self._current_layer()
+        if layer is None or len(page.layers) <= 1:
+            return
+        fallback = next(l for l in page.layers if l is not layer)
+        for shape in page.shapes:
+            if shape.layer_id == layer.id:
+                shape.layer_id = fallback.id
+        page.layers.remove(layer)
+        self._reload_scene()
+        self._refresh_layers()
+        self._refresh_layer_box()
+        self._on_scene_changed()
+
+    def _toggle_layer_lock(self) -> None:
+        layer = self._current_layer()
+        if layer is None:
+            return
+        layer.locked = not layer.locked
+        self.scene.apply_layers()
+        self._refresh_layers()
+        self._on_scene_changed()
+
+    def _assign_selected_to_layer(self) -> None:
+        layer = self._current_layer()
+        if layer is None:
+            return
+        for shape in self.view.selected_shapes():
+            if shape.layer_id != layer.id:
+                self.stack.push(SetShapeStyleCommand(self.scene, shape, "layer_id", layer.id))
+        self.scene.apply_layers()
+
+    def _refresh_layer_box(self) -> None:
+        if not hasattr(self, "layer_box"):
+            return
+        self.layer_box.blockSignals(True)
+        self.layer_box.clear()
+        for layer in self.scene.page.layers:
+            self.layer_box.addItem(layer.name, layer.id)
+        self.layer_box.blockSignals(False)
+
+    def _layer_box_changed(self, _index: int) -> None:
+        shape = self._selected_shape()
+        layer_id = self.layer_box.currentData()
+        if shape is not None and layer_id and shape.layer_id != layer_id:
+            self.stack.push(SetShapeStyleCommand(self.scene, shape, "layer_id", layer_id))
+            self.scene.apply_layers()
+
+    # ---------------------------------------------------------------- arrange
+    def _set_snap(self, on: bool) -> None:
+        self._snap_enabled = on
+        self.scene.snap_enabled = on
+
+    def _rotate_selected(self) -> None:
+        shape = self._selected_shape()
+        if shape is not None:
+            self._apply_style("rotation", (shape.rotation + 90.0) % 360.0)
+
+    def _flip_selected(self, key: str) -> None:
+        shape = self._selected_shape()
+        if shape is not None:
+            self._apply_style(key, not getattr(shape, key))
+
+    # -------------------------------------------------------------------- SVG
+    def export_svg(self, path: Optional[Path] = None) -> bool:
+        if path is None:
+            chosen, _ = QFileDialog.getSaveFileName(self, tr("Export SVG"), "diagram.svg",
+                                                    tr("SVG Image (*.svg)"))
+            if not chosen:
+                return False
+            path = Path(chosen)
+        page = self.scene.page
+        generator = QSvgGenerator()
+        generator.setFileName(str(path))
+        generator.setSize(QSize(int(page.width), int(page.height)))
+        generator.setViewBox(QRectF(0, 0, page.width, page.height))
+        generator.setTitle(self.document.title)
+        painter = QPainter(generator)
+        self.scene.render(painter, QRectF(0, 0, page.width, page.height),
+                          QRectF(0, 0, page.width, page.height))
+        painter.end()
+        return True
+
+    def import_svg(self, path: Optional[Path] = None) -> bool:
+        if path is None:
+            chosen, _ = QFileDialog.getOpenFileName(self, tr("Import SVG"), "",
+                                                    tr("SVG Image (*.svg *.svgz)"))
+            if not chosen:
+                return False
+            path = Path(chosen)
+        try:
+            source = path.read_text(encoding="utf-8", errors="strict")
+        except (OSError, UnicodeDecodeError) as exc:
+            QMessageBox.warning(self, tr("Import SVG"), str(exc))
+            return False
+        renderer = QSvgRenderer(QByteArray(source.encode("utf-8")))
+        if not renderer.isValid():
+            QMessageBox.warning(self, tr("Import SVG"), tr("That file is not a valid SVG."))
+            return False
+        size = renderer.defaultSize()
+        w = float(size.width()) if size.width() > 0 else 120.0
+        h = float(size.height()) if size.height() > 0 else 90.0
+        scale = min(1.0, 300.0 / max(w, h))
+        page = self.scene.page
+        from vmap.diagram.model import DiagramShape
+        from vmap.diagram.view import AddShapeCommand
+        shape = DiagramShape(kind="svg", name=path.stem,
+                             x=page.width / 2 - w * scale / 2, y=page.height / 2 - h * scale / 2,
+                             w=w * scale, h=h * scale, fill="", stroke="",
+                             layer_id=page.layers[0].id if page.layers else None,
+                             extras={"svg": source})
+        self.stack.push(AddShapeCommand(self.scene, shape))
+        return True
+
     # ------------------------------------------------------------- properties
     def _selected_shape(self):
         shapes = self.view.selected_shapes()
@@ -195,6 +449,14 @@ class DiagramWindow(QMainWindow):
             self.font_spin.blockSignals(True)
             self.font_spin.setValue(int(shape.font_size))
             self.font_spin.blockSignals(False)
+            self.rotation_spin.blockSignals(True)
+            self.rotation_spin.setValue(int(shape.rotation) % 360)
+            self.rotation_spin.blockSignals(False)
+            self.layer_box.blockSignals(True)
+            index = self.layer_box.findData(shape.layer_id)
+            if index >= 0:
+                self.layer_box.setCurrentIndex(index)
+            self.layer_box.blockSignals(False)
 
     def _apply_text(self) -> None:
         shape = self._selected_shape()
@@ -227,9 +489,7 @@ class DiagramWindow(QMainWindow):
         if index < 0 or index == self._page_index or index >= len(self.document.pages):
             return
         self._page_index = index
-        self.scene = DiagramScene(self.document.pages[index], self)
-        self._attach_scene(self.scene)
-        self.view.fit_page()
+        self._reload_scene()
         self._update_title()
 
     def add_page(self) -> None:
