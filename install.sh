@@ -118,10 +118,21 @@ if [ ! -x "$VENV_DIR/bin/python" ]; then
         fi
     fi
 fi
-say "Installing dependencies (PySide6 — the first run downloads ~500 MB)…"
+say "Installing dependencies (PySide6-Essentials)…"
 "$VENV_DIR/bin/python" -m pip install --upgrade pip -q
 "$VENV_DIR/bin/python" -m pip install -q --retries 10 --resume-retries 10 --timeout 60 \
     -r "$APP_DIR/requirements.txt"
+
+# Minimal Linux systems may lack the Qt runtime libraries (desktops have
+# them already). Verify Qt can load; if not, install them on Debian-likes.
+if [ "$OS" = "Linux" ] && ! "$VENV_DIR/bin/python" -c "from PySide6.QtWidgets import QApplication" 2>/dev/null; then
+    if [ -f /etc/debian_version ]; then
+        warn "Qt runtime libraries are missing — installing them (sudo)…"
+        sudo apt-get install -y libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3 libxcb-cursor0 || true
+    fi
+    "$VENV_DIR/bin/python" -c "from PySide6.QtWidgets import QApplication" 2>/dev/null \
+        || warn "Qt still cannot load — on other distros install: libEGL, libGL, libxkbcommon, fontconfig, dbus, libxcb-cursor."
+fi
 
 # ------------------------------------------------------------ 4. Launchers
 mkdir -p "$BIN_DIR"

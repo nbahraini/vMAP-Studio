@@ -86,7 +86,7 @@ if (-not (Test-Path (Join-Path $VenvDir 'Scripts\python.exe'))) {
     Say 'Creating virtual environment...'
     & $Python -m venv $VenvDir
 }
-Say 'Installing dependencies (PySide6 - the first run downloads ~500 MB)...'
+Say 'Installing dependencies (PySide6-Essentials)...'
 $VenvPython = Join-Path $VenvDir 'Scripts\python.exe'
 & $VenvPython -m pip install --upgrade pip -q
 & $VenvPython -m pip install -q --retries 10 --resume-retries 10 --timeout 60 `
