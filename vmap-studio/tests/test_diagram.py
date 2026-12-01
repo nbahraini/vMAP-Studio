@@ -41,7 +41,8 @@ def test_connector_endpoints_follow_shapes():
 
 def test_builtin_library_categories():
     masters = builtin_masters()
-    assert categories(masters) == ["Basic Shapes", "Flowchart", "BPMN", "UML", "Network", "ERD"]
+    assert categories(masters) == ["Basic Shapes", "Flowchart", "BPMN", "UML", "Network", "ERD",
+                                   "Electrical", "P&ID", "HVAC", "Floor Plan"]
     kinds = {m.kind for m in masters}
     assert {"rect", "diamond", "database", "document", "terminator"} <= kinds
     assert all(m.id for m in masters) and len({m.id for m in masters}) == len(masters)
@@ -49,7 +50,9 @@ def test_builtin_library_categories():
     for master in masters:
         if master.svg:
             ET.fromstring(master.svg)  # artwork must be valid XML
-    assert len(masters) >= 40
+    assert len(masters) >= 80
+    for category in ("Electrical", "P&ID", "HVAC", "Floor Plan"):
+        assert sum(1 for m in masters if m.category == category) >= 8
 
 
 @pytest.fixture
@@ -483,6 +486,63 @@ def test_window_link_data(diagram_window, tmp_path):
     assert shape.properties["state"] == "on"
     win.apply_data_graphics("state", "callout")
     assert shape.extras["callout"] == "state: on"
+
+
+_AI_ANSWER = """```json
+{"title": "Login Flow",
+ "shapes": [{"name": "start", "kind": "terminator", "text": "Start"},
+            {"name": "enter", "kind": "rect", "text": "Enter credentials"},
+            {"name": "check", "kind": "diamond", "text": "Valid?"},
+            {"name": "dash", "kind": "rect", "text": "Dashboard"},
+            {"name": "err", "kind": "rect", "text": "Show error"},
+            {"name": "weird", "kind": "hologram", "text": "Mystery"}],
+ "connectors": [{"from": "start", "to": "enter"},
+                {"from": "enter", "to": "check"},
+                {"from": "check", "to": "dash", "label": "Yes"},
+                {"from": "check", "to": "err", "label": "No"},
+                {"from": "err", "to": "enter"},
+                {"from": "check", "to": "nowhere"}]}
+```"""
+
+
+def test_ai_pipeline_with_fake_transport():
+    from vmap.diagram.ai import generate_diagram
+    seen = {}
+    def fake(prompt):
+        seen["prompt"] = prompt
+        return _AI_ANSWER
+    doc, report = generate_diagram("login flowchart", transport=fake)
+    assert "login" in seen["prompt"]
+    assert doc.title == "Login Flow"
+    texts = {s.name: s for s in doc.page.shapes}
+    assert len(texts) == 6
+    assert texts["weird"].kind == "rect"            # unknown kind replaced
+    assert len(doc.page.connectors) == 5            # bad-endpoint connector dropped
+    assert any("nowhere" in note for note in report)
+    ys = {name: s.y for name, s in texts.items()}
+    assert ys["start"] < ys["enter"] < ys["check"] < ys["dash"]
+    assert ys["dash"] == ys["err"]                  # same layer, side by side
+    labels = {c.label for c in doc.page.connectors}
+    assert {"Yes", "No"} <= labels
+
+
+def test_ai_requires_key_without_transport():
+    from vmap.diagram.ai import generate_diagram
+    import os
+    old = os.environ.pop("GEMINI_API_KEY", None)
+    try:
+        with pytest.raises(ValueError, match="API key"):
+            generate_diagram("anything")
+    finally:
+        if old is not None:
+            os.environ["GEMINI_API_KEY"] = old
+
+
+def test_window_ai_generate(diagram_window):
+    win = diagram_window
+    ok, report = win.ai_generate("login", transport=lambda prompt: _AI_ANSWER)
+    assert ok and win.document.title == "Login Flow"
+    assert len(win.document.page.shapes) == 6
 
 
 def test_window_save_and_reopen(diagram_window, tmp_path):

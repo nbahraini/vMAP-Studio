@@ -14,11 +14,11 @@ from typing import Optional
 from PySide6.QtCore import QByteArray, QRectF, QSize, Qt
 from PySide6.QtGui import QAction, QColor, QPainter, QUndoStack
 from PySide6.QtSvg import QSvgGenerator, QSvgRenderer
-from PySide6.QtWidgets import (QColorDialog, QComboBox, QDockWidget, QFileDialog,
-                               QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget,
-                               QListWidgetItem, QMainWindow, QMenu, QMessageBox,
-                               QPlainTextEdit, QPushButton, QSpinBox, QToolBar,
-                               QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QColorDialog, QComboBox, QDialog, QDockWidget,
+                               QFileDialog, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
+                               QListWidget, QListWidgetItem, QMainWindow, QMenu,
+                               QMessageBox, QPlainTextEdit, QPushButton, QSpinBox,
+                               QToolBar, QVBoxLayout, QWidget)
 
 from vmap.diagram.library import builtin_masters, categories
 from vmap.diagram.model import DiagramDocument, DiagramPage, Master
@@ -120,6 +120,7 @@ class DiagramWindow(QMainWindow):
         action(tr("Link Data…"), self.link_data_dialog)
         action(tr("Data Graphics…"), self.data_graphics_dialog)
         action(tr("Refresh Data"), self.refresh_data)
+        action(tr("AI Diagram…"), self.ai_diagram_dialog)
         toolbar.addSeparator()
         toolbar.addWidget(QLabel(tr("Page:")))
         self.page_box = QComboBox()
@@ -807,6 +808,67 @@ class DiagramWindow(QMainWindow):
         self._sync_page()
         if report:
             self._show_report(tr("Refresh Data"), report)
+
+    # ------------------------------------------------------------ AI (Phase 8)
+    def ai_generate(self, description: str, api_key: str = "",
+                    transport=None) -> tuple[bool, list[str]]:
+        """Generate a diagram from a description and open it as the document."""
+        from vmap.diagram.ai import generate_diagram
+        try:
+            document, report = generate_diagram(description, api_key=api_key,
+                                                transport=transport)
+        except ValueError as exc:
+            return False, [str(exc)]
+        for master in self.masters:
+            if all(m.id != master.id for m in document.masters):
+                document.masters.append(master)
+        self._set_document(document)
+        return True, report
+
+    def ai_diagram_dialog(self) -> None:
+        import os
+        dialog = QDialog(self)
+        dialog.setWindowTitle(tr("AI Diagram (Gemini)"))
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel(tr("Describe the diagram:")))
+        description = QPlainTextEdit()
+        description.setPlaceholderText(
+            tr("e.g. Flowchart for user login: enter credentials, validate them, "
+               "if valid open the dashboard, otherwise show an error and retry."))
+        description.setMinimumSize(440, 110)
+        layout.addWidget(description)
+        layout.addWidget(QLabel(tr("Gemini API key (or set GEMINI_API_KEY):")))
+        key_edit = QLineEdit(os.environ.get("GEMINI_API_KEY", ""))
+        key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        layout.addWidget(key_edit)
+        buttons = QHBoxLayout()
+        generate = QPushButton(tr("Generate"))
+        cancel = QPushButton(tr("Cancel"))
+        buttons.addStretch(1)
+        buttons.addWidget(cancel)
+        buttons.addWidget(generate)
+        layout.addLayout(buttons)
+        cancel.clicked.connect(dialog.reject)
+        result: dict = {}
+        def run() -> None:
+            text = description.toPlainText().strip()
+            if not text:
+                return
+            generate.setEnabled(False)
+            generate.setText(tr("Generating…"))
+            from PySide6.QtWidgets import QApplication
+            QApplication.processEvents()
+            ok, report = self.ai_generate(text, key_edit.text().strip())
+            result["ok"] = ok
+            if ok:
+                dialog.accept()
+                self._show_report(tr("AI Diagram"), report)
+            else:
+                QMessageBox.warning(dialog, tr("AI Diagram"), "\n".join(report))
+                generate.setEnabled(True)
+                generate.setText(tr("Generate"))
+        generate.clicked.connect(run)
+        dialog.exec()
 
     def open_vsd_file(self, path: Path) -> bool:
         from vmap.diagram.vsd import import_vsd

@@ -194,7 +194,7 @@ class ShapeItem(QGraphicsItem):
 
     def boundingRect(self) -> QRectF:
         label = 20.0 if (self.model.kind == "svg" and self.model.text) else 0.0
-        return QRectF(-3, -3, self.model.w + 6, self.model.h + 6 + label)
+        return QRectF(-27, -3, self.model.w + 54, self.model.h + 6 + label)
 
     def sync_from_model(self) -> None:
         self.prepareGeometryChange()
@@ -247,8 +247,9 @@ class ShapeItem(QGraphicsItem):
             painter.setFont(font)
             painter.setPen(QPen(QColor(s.text_color)))
             if s.kind == "svg":
-                # icon shapes carry their label underneath, like Visio network shapes
-                painter.drawText(QRectF(0, s.h + 2, s.w, 18),
+                # icon shapes carry their label underneath, like Visio network
+                # shapes; the label box is wider than the icon so long names fit
+                painter.drawText(QRectF(-24, s.h + 2, s.w + 48, 18),
                                  Qt.AlignmentFlag.AlignCenter, s.text)
             else:
                 painter.drawText(rect.adjusted(6, 4, -6, -4),

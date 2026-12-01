@@ -164,9 +164,28 @@ by category, colour by numeric gradient, and text callouts rendered
 under shapes. Still open from the original Phase 6 line: XLSX/SQLite
 sources, containers,
 groups v2, shape protection.
-Phase 7 — engineering libraries (rack, SAN, electrical, floor plan),
+Phase 7 ✅ — engineering libraries: 38 new masters in four categories —
+Electrical (10: resistor, capacitor, ground, battery, switch, lamp,
+diode, transformer, motor, fuse), P&ID (9: pump, control/gate valves,
+tank, heat exchanger, compressor, instrument, flow element, reactor),
+HVAC (8: fan, coils, damper, VAV box, air handler, chiller, thermostat)
+and Floor Plan (11: door, window, stairs, toilet, sink, bathtub, bed,
+sofa, table, kitchen counter, wall). Standard functional glyphs drawn
+as original geometric SVG in the house style; icon labels now get a
+wider label box so long names are not clipped. (Rack/SAN sets from the
+original line remain open.)
 specialised tools.
-Phase 8 — AI engine: text→diagram (flowchart/BPMN/UML/network),
+Phase 8 ✅ — AI engine (vmap/diagram/ai.py): a natural-language
+description is sent to Google Gemini, which returns a strict JSON
+diagram spec; the app validates it (unknown kinds replaced, dangling
+connectors dropped, duplicate ids renamed — all reported) and lays it
+out in topological layers (Kahn layering, so retry loops don't drag
+targets down). Bring-your-own-key: the app reads GEMINI_API_KEY or the
+key entered in the AI Diagram dialog (memory only, never saved);
+default model gemini-flash-latest because pinned versions retire.
+Verified live against the real API (login flowchart: 7 shapes,
+7 connectors, 6 layers). Still open from the original line:
+modify-existing-diagram prompts, Mermaid/PlantUML text import.
 diagram→Mermaid/PlantUML, analysis/suggestions (Gemini API connector).
 Phase 9 — performance (thousands of shapes), autosave/crash recovery,
 fidelity test corpus.
