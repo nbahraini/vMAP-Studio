@@ -137,7 +137,15 @@ save/open), VSSX/VSSM import with geometry approximation + preserved
 master XML + a written compatibility report, and a template gallery
 (Flowchart, Organization Chart, Network Diagram, UML Class Diagram).
 VSSX export arrives with the Phase 4 VSDX writer.
-Phase 4 — VSDX import/export + compatibility report + round-trip tests.
+Phase 4 ✅ — VSDX import/export (vmap/diagram/vsdx.py) + compatibility
+reports + round-trip and foreign-file tests, validated externally by
+rendering exports in LibreOffice/libvisio. Lessons baked into the writer:
+OPC parts must use default (unprefixed) namespaces; Character Size and
+LineWeight are stored in inches despite their PT display unit; connector
+1-D shapes need a full pin frame (centre pin, bbox size, FlipX/FlipY,
+TxtPin/TxtWidth) or renderers collapse them to the origin. Known limit:
+libvisio does not draw LineEndArrow arrowheads (the cells are written
+per spec; Visio itself honours them).
 Phase 5 — legacy VSD via the LibreOffice/libvisio adapter.
 Phase 6 — data linking (CSV/XLSX/SQLite), data graphics, containers,
 groups v2, shape protection.

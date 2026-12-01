@@ -115,6 +115,7 @@ class DiagramWindow(QMainWindow):
         toolbar.addSeparator()
         action(tr("Export SVG…"), lambda: self.export_svg())
         action(tr("Import SVG…"), lambda: self.import_svg())
+        action(tr("Export VSDX…"), lambda: self.export_vsdx_file())
         toolbar.addSeparator()
         toolbar.addWidget(QLabel(tr("Page:")))
         self.page_box = QComboBox()
@@ -684,9 +685,13 @@ class DiagramWindow(QMainWindow):
     def open_document(self) -> None:
         if not self._maybe_save():
             return
-        path, _ = QFileDialog.getOpenFileName(self, tr("Open Diagram"), "",
-                                              tr("VMap Diagram (*.vdiag.json *.json)"))
+        path, _ = QFileDialog.getOpenFileName(
+            self, tr("Open Diagram"), "",
+            tr("Diagrams (*.vdiag.json *.json *.vsdx);;Visio Drawing (*.vsdx)"))
         if not path:
+            return
+        if Path(path).suffix.lower() == ".vsdx":
+            self.open_vsdx_file(Path(path))
             return
         try:
             data = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -695,6 +700,43 @@ class DiagramWindow(QMainWindow):
             QMessageBox.warning(self, tr("Open Diagram"), str(exc))
             return
         self._set_document(document, Path(path))
+
+    # ------------------------------------------------------------------ VSDX
+    def _show_report(self, title: str, report: list[str]) -> None:
+        if not report:
+            return
+        box = QMessageBox(self)
+        box.setWindowTitle(title)
+        box.setText(report[0])
+        if len(report) > 1:
+            box.setDetailedText("\n".join(report))
+        box.exec()
+
+    def open_vsdx_file(self, path: Path) -> bool:
+        from vmap.diagram.vsdx import import_vsdx
+        try:
+            document, report = import_vsdx(path)
+        except ValueError as exc:
+            QMessageBox.warning(self, tr("Open VSDX"), str(exc))
+            return False
+        for master in self.masters:
+            if all(m.id != master.id for m in document.masters):
+                document.masters.append(master)
+        self._set_document(document)  # native path stays None: Save writes .vdiag.json
+        self._show_report(tr("VSDX Import Report"), report)
+        return True
+
+    def export_vsdx_file(self, path: Optional[Path] = None) -> bool:
+        if path is None:
+            chosen, _ = QFileDialog.getSaveFileName(self, tr("Export VSDX"), "diagram.vsdx",
+                                                    tr("Visio Drawing (*.vsdx)"))
+            if not chosen:
+                return False
+            path = Path(chosen)
+        from vmap.diagram.vsdx import export_vsdx
+        report = export_vsdx(self.document, path)
+        self._show_report(tr("VSDX Export Report"), report)
+        return True
 
     def save_document(self) -> bool:
         if self.path is None:

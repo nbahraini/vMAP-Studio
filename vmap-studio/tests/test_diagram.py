@@ -253,6 +253,108 @@ def test_custom_stencil_persists(qapp, tmp_path):
     win2.close()
 
 
+def test_vsdx_round_trip(tmp_path):
+    from vmap.diagram.model import Connector, DiagramShape, Layer
+    from vmap.diagram.vsdx import export_vsdx, import_vsdx
+    doc = DiagramDocument(title="Round Trip")
+    page = doc.page
+    page.layers.append(Layer(name="Background"))
+    a = DiagramShape(kind="rect", x=100, y=80, w=140, h=60, text="Start Here",
+                     fill="#ffcc00", stroke="#333333", properties={"Owner": "Ops"})
+    b = DiagramShape(kind="ellipse", x=100, y=240, w=120, h=80, text="Check",
+                     rotation=15.0, layer_id=page.layers[1].id)
+    page.shapes += [a, b]
+    page.connectors.append(Connector(source_id=a.id, target_id=b.id, label="flow"))
+    out = tmp_path / "round.vsdx"
+    report = export_vsdx(doc, out)
+    assert report and out.exists()
+    import zipfile
+    with zipfile.ZipFile(out) as package:
+        names = set(package.namelist())
+    assert {"[Content_Types].xml", "visio/document.xml", "visio/pages/pages.xml",
+            "visio/pages/page1.xml", "_rels/.rels"} <= names
+    doc2, _report2 = import_vsdx(out)
+    shapes = doc2.page.shapes
+    assert len(shapes) == 2 and len(doc2.page.connectors) == 1
+    ra = next(s for s in shapes if s.text == "Start Here")
+    assert ra.kind == "rect" and abs(ra.x - 100) < 1 and abs(ra.w - 140) < 1
+    assert ra.fill == "#ffcc00" and ra.properties.get("Owner") == "Ops"
+    el = next(s for s in shapes if s.text == "Check")
+    assert el.kind == "ellipse" and abs(el.rotation - 15.0) < 0.5
+    background = next(l for l in doc2.page.layers if l.name == "Background")
+    assert el.layer_id == background.id
+    conn = doc2.page.connectors[0]
+    assert {conn.source_id, conn.target_id} == {ra.id, el.id} and conn.label == "flow"
+
+
+def _write_foreign_vsdx(path):
+    import zipfile
+    ns = 'xmlns="http://schemas.microsoft.com/office/visio/2012/main"'
+    rns = 'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"'
+    prns = 'xmlns="http://schemas.openxmlformats.org/package/2006/relationships"'
+    masters = (f'<Masters {ns} {rns}>'
+               '<Master ID="2" NameU="Process" Name="Process"><Rel r:id="rId1"/></Master></Masters>')
+    mrels = f'<Relationships {prns}><Relationship Id="rId1" Type="t" Target="master1.xml"/></Relationships>'
+    rows = "".join(f'<Row T="RelLineTo"><Cell N="X" V="{x}"/><Cell N="Y" V="{y}"/></Row>'
+                   for x, y in ((1, 0), (1, 1), (0, 1), (0, 0)))
+    master1 = (f'<MasterContents {ns}><Shape ID="1" Type="Shape">'
+               '<Cell N="Width" V="1.5"/><Cell N="Height" V="0.75"/>'
+               f'<Section N="Geometry">{rows}</Section></Shape></MasterContents>')
+    pages = (f'<Pages {ns} {rns}><Page ID="0" NameU="Page-1" Name="Page-1">'
+             '<PageSheet><Cell N="PageWidth" V="11"/><Cell N="PageHeight" V="8.5"/>'
+             '<Section N="Layer"><Row IX="0"><Cell N="Name" V="Background"/>'
+             '<Cell N="Visible" V="1"/><Cell N="Lock" V="0"/></Row></Section></PageSheet>'
+             '<Rel r:id="rId1"/></Page></Pages>')
+    prels = f'<Relationships {prns}><Relationship Id="rId1" Type="t" Target="page1.xml"/></Relationships>'
+    page1 = (f'<PageContents {ns}><Shapes>'
+             '<Shape ID="1" NameU="Process" Name="Process" Type="Shape" Master="2">'
+             '<Cell N="PinX" V="2"/><Cell N="PinY" V="6"/><Cell N="LayerMember" V="0"/>'
+             '<Text>From Master</Text></Shape>'
+             '<Shape ID="2" NameU="Ellipse" Name="Ellipse" Type="Shape">'
+             '<Cell N="PinX" V="5"/><Cell N="PinY" V="6"/><Cell N="Width" V="1.4"/>'
+             '<Cell N="Height" V="1"/>'
+             '<Section N="Geometry"><Row T="EllipseTo"><Cell N="X" V="1.4"/>'
+             '<Cell N="Y" V="0.5"/></Row></Section><Text>Oval</Text></Shape>'
+             '<Shape ID="3" NameU="Connector" Name="Connector" Type="Shape">'
+             '<Cell N="BeginX" V="2.75"/><Cell N="BeginY" V="6"/>'
+             '<Cell N="EndX" V="4.3"/><Cell N="EndY" V="6"/>'
+             '<Cell N="LineEndArrow" V="4"/></Shape>'
+             '</Shapes><Connects>'
+             '<Connect FromSheet="3" FromCell="BeginX" ToSheet="1" ToCell="PinX"/>'
+             '<Connect FromSheet="3" FromCell="EndX" ToSheet="2" ToCell="PinX"/>'
+             '</Connects></PageContents>')
+    with zipfile.ZipFile(path, "w") as package:
+        package.writestr("[Content_Types].xml", "<Types/>")
+        package.writestr("visio/masters/masters.xml", masters)
+        package.writestr("visio/masters/_rels/masters.xml.rels", mrels)
+        package.writestr("visio/masters/master1.xml", master1)
+        package.writestr("visio/pages/pages.xml", pages)
+        package.writestr("visio/pages/_rels/pages.xml.rels", prels)
+        package.writestr("visio/pages/page1.xml", page1)
+
+
+def test_vsdx_import_foreign_file(tmp_path):
+    from vmap.diagram.vsdx import import_vsdx
+    path = tmp_path / "foreign.vsdx"
+    _write_foreign_vsdx(path)
+    doc, report = import_vsdx(path)
+    page = doc.page
+    assert abs(page.width - 792.0) < 1 and abs(page.height - 612.0) < 1
+    assert len(page.shapes) == 2 and len(page.connectors) == 1
+    from_master = next(s for s in page.shapes if s.text == "From Master")
+    assert from_master.kind == "rect"  # kind/size inherited from the master
+    assert abs(from_master.w - 108.0) < 1 and abs(from_master.x - 90.0) < 1
+    assert abs(from_master.y - 153.0) < 1
+    background = next(l for l in page.layers if l.name == "Background")
+    assert from_master.layer_id == background.id
+    oval = next(s for s in page.shapes if s.text == "Oval")
+    assert oval.kind == "ellipse"
+    conn = page.connectors[0]
+    assert {conn.source_id, conn.target_id} == {from_master.id, oval.id}
+    assert conn.arrow_end is True
+    assert "Imported 1 page" in report[0]
+
+
 def test_window_save_and_reopen(diagram_window, tmp_path):
     from PySide6.QtCore import QPointF
     win = diagram_window
