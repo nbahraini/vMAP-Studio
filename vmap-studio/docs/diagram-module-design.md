@@ -1,0 +1,145 @@
+# Diagramming & Visio Interoperability Module — Technical Design
+
+Status: design approved for incremental implementation (Phase 1 implemented).
+Scope source: project specification "Complete EdrawMax and Microsoft
+Visio-Compatible Diagramming and Engineering Module" (sections 1–20).
+
+## 1. Existing architecture — what is reused
+
+vMAP-Studio is a PySide6 mind-mapping application. Inspection findings:
+
+| Component | Location | Reuse for the diagram module |
+|---|---|---|
+| App shell, UI modes (Classic/Visio/EdrawMax), settings DB, icons | `vmap/ui/mainwindow.py`, `vmap/ui/uimodes.py`, `vmap/ui/context.py` | Direct: the module opens inside the same shell and inherits the app-wide UI mode stylesheets. |
+| Format registry pattern | `vmap/formats/base.py`, `vmap/formats/universal.py` | Pattern reused: one adapter class per format with import/export + a compatibility report. |
+| Undo (mind-map core) | `vmap/core/commands.py` (custom `Command` stack) | Pattern only. The diagram module uses `QUndoStack`/`QUndoCommand`, the Qt standard, because diagram edits are item-local. Documented divergence. |
+| Canvas | `vmap/ui/canvas/view.py` (`MapView`, QGraphicsView) | Not reusable: it renders a topic tree. The diagram module has its own scene/view (`vmap/diagram/view.py`) on the same QGraphics stack. |
+| Mind-map model | `vmap/core/model.py` (Workbook/Sheet/Topic tree) | Not reused: a tree cannot represent free-form diagrams. The diagram module has an independent document model (below). Mind maps are untouched. |
+| Background tasks | `vmap/ui/tasks.py` | Reused later for large file import/export. |
+| Themes engine | `vmap/themes/engine.py` | Colour conventions reused for default shape styling. |
+
+Key architectural decision: **the diagram module is a sibling subsystem**
+(`vmap/diagram/`), not a modification of the mind-map core. Existing
+functionality cannot regress; the module integrates through the shell
+(File menu, UI modes) and through the format-adapter pattern.
+
+## 2. Subsystem map (spec §16)
+
+| # | Subsystem | Package | Phase |
+|---|---|---|---|
+| 1 | Document Engine | `vmap/diagram/model.py` | 1 ✅ |
+| 2 | Vector Graphics Engine | `vmap/diagram/view.py` (scene/items) | 1 ✅ (core), 2 (paths/nodes) |
+| 3 | Shape Engine | `vmap/diagram/model.py` (geometry kinds) | 1 ✅, 2 |
+| 4 | Stencil Engine | `vmap/diagram/library.py` | 1 ✅ (built-in), 3 (VSSX, custom) |
+| 5 | Connector Engine | `vmap/diagram/model.py` + `view.py` | 1 ✅ (straight), 2 (routing) |
+| 6 | Text Engine | item text now; rich text later | 2, 6 |
+| 7 | Layout Engine | — | 7, 8 |
+| 8 | Page Engine | `vmap/diagram/model.py` (pages) | 1 ✅ |
+| 9 | Layer Engine | `vmap/diagram/model.py` (layers) | 1 ✅ (model), 2 (UI) |
+| 10 | Data Engine | shape `properties` dict now | 6 |
+| 11 | Visio Import Engine | `vmap/diagram/formats/vsdx.py` | 4 (VSDX), 5 (VSD) |
+| 12 | Visio Export Engine | `vmap/diagram/formats/vsdx.py` | 4 |
+| 13 | Template Engine | — | 3 |
+| 14 | AI Diagram Engine | — (Gemini connector available) | 8 |
+| 15 | File Conversion Engine | format adapters (SVG/PNG/PDF exist app-wide) | 2–4 |
+
+## 3. Internal document model (spec §3)
+
+Pure Python, Qt-free, JSON-serialisable (`schema` versioned):
+
+- `DiagramDocument`: id, title, metadata, `pages[]`, `masters[]`.
+- `DiagramPage`: id, name, width/height in **points** (1/72"), background,
+  `layers[]`, `shapes[]` (z-order = list order), `connectors[]`.
+- `DiagramShape`: id, name, `kind` (geometry), x/y/w/h (points, top-left
+  origin, y-down — the VSDX adapter flips Y because Visio is y-up),
+  rotation, flip flags, fill/stroke/stroke-width, text + text style,
+  `layer_id`, `master_id`, `group_id`, locked/visible, `properties`
+  (custom shape data), `data` (data-graphics fields).
+- `Connector`: id, `source_id`/`target_id` (dynamic attachment — endpoints
+  resolve from the attached shapes' anchor points, so connectors follow
+  shapes), fallback endpoint points, kind (straight / right-angle /
+  curved), waypoints, label, arrowheads.
+- `Layer`: id, name, visible, locked.
+- `Master`: id, name, kind, default size/style — stencil entries and
+  imported Visio masters both land here; shapes reference masters by id.
+
+Unsupported/unknown data is never dropped silently: adapters keep an
+`extras` bag per element and every import produces a **compatibility
+report** (imported / partial / unsupported / converted), per spec §13.
+
+## 4. Format strategy
+
+### VSDX (Phase 4) — OPC package, per spec §14
+ZIP package; parts: `[Content_Types].xml`, `_rels/.rels`,
+`visio/document.xml`, `visio/pages/page*.xml` + `pages.xml`,
+`visio/masters/master*.xml` + `masters.xml`, `visio/theme/theme*.xml`,
+`docProps/`. Implementation: `zipfile` + `xml.etree.ElementTree` with
+explicit namespace handling; relationships resolved through each part's
+`.rels`. Geometry sections (MoveTo/LineTo/EllipseTo…), Connects section
+for connector glue, ShapeSheet cells (PinX/PinY/Width/Height/Angle,
+FillForegnd, LineColor…) mapped to/from the internal model. Round-trip
+fidelity tests per spec §18 compare structure before/after.
+
+### VSD / VSS / VST legacy binary (Phase 5)
+The binary VSD format (OLE/CFB) has no pure-Python writer and only
+partial readers. Strategy, in order:
+1. Optional external adapter: if LibreOffice is installed, convert
+   VSD→VSDX/ODG headlessly (libvisio) and import the result; the report
+   states the conversion path honestly.
+2. Without LibreOffice: detect and report "legacy binary import requires
+   the LibreOffice converter" — never pretend to parse it.
+VSD **export** is not planned (no feasible serializer); editable output
+is VSDX, as the spec allows ("clearly report the limitation").
+
+### VSSX / VSTX / VSDM / VSSM / VSTM (Phases 3–4)
+Same OPC structure as VSDX: stencils = masters parts; templates =
+document parts; macro-enabled variants are parsed identically with
+macro parts **preserved but never executed**.
+
+### Other formats
+SVG import/export (geometry-level), draw.io `.drawio` XML import,
+Mermaid/PlantUML text import (Phase 8 with the AI engine), Graphviz DOT
+import, PNG/JPEG/PDF export via the existing render pipeline.
+
+## 5. Licensing register
+
+- VSDX/VSSX/VSTX: covered by Microsoft's Open Specification Promise
+  ([MS-VSDX]); implementation from the published specification is
+  permitted. No Microsoft assets are redistributed.
+- Built-in shape libraries: **original vector geometry authored in
+  code** for this project (basic/flowchart/BPMN-style/UML-style
+  primitives). No Microsoft, Cisco, AWS or other vendor stencil packs
+  are bundled; vendor libraries arrive only as user-imported stencils.
+  (AWS/Azure/GCP icon sets are usable only under their own terms —
+  they are *not* bundled by default; this is flagged, not assumed.)
+- libvisio/LibreOffice: LGPL/MPL — used only as an external, optional
+  converter process, never linked or bundled.
+- t.me/Linuxor (suggested by the project owner): a FOSS-discovery
+  channel; no stencil library with a clear licence was found there.
+  Anything sourced from Telegram requires per-item licence verification
+  before bundling; default libraries stay original.
+
+## 6. Roadmap & acceptance gates (spec §19)
+
+Phase 1 ✅ — document model, canvas window, basic shapes, connectors,
+layers/masters in the model, native `.vdiag.json` save/load, undo/redo.
+Gate: test suite green, window verified visually.
+Phase 2 — editing depth: inline rich text, resize/rotate handles v2,
+right-angle + curved connectors, alignment/distribute, snap/guides,
+layers UI, SVG import/export.
+Phase 3 — stencil/template engine: custom stencils, VSSX import,
+template gallery, more built-in libraries (BPMN, UML, network, ERD).
+Phase 4 — VSDX import/export + compatibility report + round-trip tests.
+Phase 5 — legacy VSD via the LibreOffice/libvisio adapter.
+Phase 6 — data linking (CSV/XLSX/SQLite), data graphics, containers,
+groups v2, shape protection.
+Phase 7 — engineering libraries (rack, SAN, electrical, floor plan),
+specialised tools.
+Phase 8 — AI engine: text→diagram (flowchart/BPMN/UML/network),
+diagram→Mermaid/PlantUML, analysis/suggestions (Gemini API connector).
+Phase 9 — performance (thousands of shapes), autosave/crash recovery,
+fidelity test corpus.
+Phase 10 — final integration polish.
+
+Each phase lands as its own commit with tests; no phase claims the
+next phase's compatibility.

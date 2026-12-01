@@ -83,6 +83,7 @@ class MainWindow(QMainWindow):
         self._count_cache: tuple = (None, -1, 0)
         self._lossy_source: Optional[Path] = None
         self._busy = False
+        self._diagram_windows: list = []
         self._ui_mode = "classic"
         self._mode_combo: Optional[QComboBox] = None
         self._zen = False
@@ -224,6 +225,8 @@ class MainWindow(QMainWindow):
         # File
         self.a_new = A(tr("&New Workbook"), self.new_document, S.New, "new", icon_text=tr("New"))
         self.a_open = A(tr("&Open\u2026"), self.open_dialog, S.Open, "open", icon_text=tr("Open"))
+        self.a_new_diagram = A(tr("New &Diagram\u2026"), self.new_diagram, "Ctrl+Shift+D",
+                               icon_text=tr("Diagram"))
         self.a_save = A(tr("&Save"), self.save, S.Save, "save", icon_text=tr("Save"))
         self.a_save_as = A(tr("Save &As\u2026"), self.save_as, "Ctrl+Shift+S")
         self.a_save_copy = A(tr("Save a &Copy\u2026"), self.save_copy)
@@ -345,7 +348,7 @@ class MainWindow(QMainWindow):
     def _build_menus(self) -> None:
         mb = self.menuBar()
         m = mb.addMenu(tr("&File"))
-        m.addActions([self.a_new, self.a_open])
+        m.addActions([self.a_new, self.a_open, self.a_new_diagram])
         self.recent_menu = m.addMenu(tr("Open &Recent"))
         self.recent_menu.setToolTipsVisible(True)
         self.recent_menu.aboutToShow.connect(self._fill_recent)
@@ -970,6 +973,16 @@ class MainWindow(QMainWindow):
         if answer == std.Save:
             return self.save()
         return answer == std.Discard
+
+    def new_diagram(self) -> None:
+        """Open a free-form diagram editor window (diagramming module)."""
+        from vmap.diagram.window import DiagramWindow
+        window = DiagramWindow(self.ctx, self)
+        self._diagram_windows.append(window)
+        window.destroyed.connect(
+            lambda _obj=None, w=window: self._diagram_windows.remove(w)
+            if w in self._diagram_windows else None)
+        window.show()
 
     def new_document(self) -> None:
         if self._busy:
