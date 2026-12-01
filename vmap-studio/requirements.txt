@@ -1,4 +1,7 @@
 # vMAP-Studio runtime dependencies (mirrors pyproject.toml).
 # The run.sh / run.bat launchers install these into a local .venv and keep
 # them there between runs.
-PySide6>=6.6
+# PySide6-Essentials is enough: the app uses QtCore/QtGui/QtWidgets/QtSvg
+# only, and skipping the Addons wheels (WebEngine etc.) keeps installs
+# much smaller and faster.
+PySide6-Essentials>=6.6

@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Modular, cross-platform mind mapping and visual thinking platform (Phase 1)."
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["PySide6>=6.6"]
+dependencies = ["PySide6-Essentials>=6.6"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
