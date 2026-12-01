@@ -1,0 +1,19 @@
+[package]
+name = "vmap-studio-rs"
+version = "2.0.0"
+edition = "2021"
+description = "vMAP-Studio 2.0 — Rust port of the mind-mapping and Visio-compatible diagramming studio"
+license = "MIT"
+
+[dependencies]
+eframe = "0.29"
+egui = "0.29"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rfd = "0.14"
+regex = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+
+[profile.release]
+lto = true
+codegen-units = 1

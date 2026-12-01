@@ -1,0 +1,61 @@
+name: Build vMAP-Studio 2.0 (Rust)
+
+on:
+  push:
+    branches: [version-2]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Linux system libraries for egui/winit
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libxcb-cursor0 libegl1 libgl1 \
+            libwayland-dev libx11-xcb-dev libfontconfig1-dev
+
+      - name: Build release
+        working-directory: vmap-studio-rs
+        run: cargo build --release
+
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p dist
+          cp vmap-studio-rs/target/release/vmap-studio-rs dist/
+          tar -czf vmap-studio-2.0-linux-x64.tar.gz -C dist vmap-studio-rs
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          mkdir dist
+          copy vmap-studio-rs\target\release\vmap-studio-rs.exe dist\
+          Compress-Archive -Path dist\vmap-studio-rs.exe -DestinationPath vmap-studio-2.0-windows-x64.zip
+
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p dist
+          cp vmap-studio-rs/target/release/vmap-studio-rs dist/
+          tar -czf vmap-studio-2.0-macos.tar.gz -C dist vmap-studio-rs
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vmap-studio-2.0-${{ runner.os }}
+          path: |
+            vmap-studio-2.0-*.tar.gz
+            vmap-studio-2.0-*.zip
+          if-no-files-found: error
