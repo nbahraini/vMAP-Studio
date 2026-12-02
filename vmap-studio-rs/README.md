@@ -81,11 +81,20 @@ the second mode (top-left switch).
   templates (flowchart, org chart, network, UML, BPMN, ERD, floor
   plan, rack, timeline, pyramid, SWOT, Gantt, Kanban, mind map,
   the fishbone family and more), searchable by name and category.
+- **External file import** — File ▸ Import in the backstage, and
+  Insert ▸ Import on the ribbon: SVG (as one scalable vector shape);
+  Visio drawings (.vsdx) with every page converted to editable
+  shapes and connectors keeping their text, fill and line colours;
+  Visio stencils/shapes (.vssx/.vssm) laid out on a new page; legacy
+  .vsd via a locally installed LibreOffice; Adobe Illustrator, EPS
+  and PDF vector paths; and DXF. Every import ends with a short
+  compatibility report (approximated arcs, master-only geometry,
+  macros noted but never executed).
 - **Mind maps** — topic tree with balanced layout, inline editing,
   Tab/Enter/Del shortcuts, drag to offset topics, JSON save/load.
 
-Not yet ported (still available in v1): VSDX/VSD/VSSX file import and
-VSDX export, CSV/XLSX/SQLite data linking with data graphics, and the
+Not yet ported (still available in v1): VSDX export,
+CSV/XLSX/SQLite data linking with data graphics, and the
 Classic/Visio/EdrawMax Python UI modes.
 
 ## Build

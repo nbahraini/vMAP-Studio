@@ -1,6 +1,6 @@
 [package]
 name = "vmap-studio-rs"
-version = "2.5.0"
+version = "2.6.0"
 edition = "2021"
 description = "vMAP-Studio 2.0 — Rust port of the mind-mapping and Visio-compatible diagramming studio"
 license = "MIT"
@@ -13,6 +13,8 @@ serde_json = "1"
 rfd = "0.14"
 regex = "1.11"
 calamine = "0.30"
+zip = "2"
+flate2 = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "ico"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 

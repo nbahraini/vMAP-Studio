@@ -1,4 +1,4 @@
-//! vMAP-Studio 2.5 — Rust port.
+//! vMAP-Studio 2.6 — Rust port.
 //!
 //! Default UI mirrors Microsoft Visio (see the diagram editor): ribbon,
 //! Shapes pane, rulers, page tabs, status bar. The mind-map editor is
@@ -70,7 +70,7 @@ impl eframe::App for VmapApp {
         ctx.set_visuals(egui::Visuals::light());
         egui::TopBottomPanel::top("appbar").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("vMAP-Studio 2.5").strong().size(15.0));
+                ui.label(egui::RichText::new("vMAP-Studio 2.6").strong().size(15.0));
                 ui.separator();
                 if ui.selectable_label(self.mode == Mode::Diagram, "▦ Diagram").clicked() {
                     self.mode = Mode::Diagram;
@@ -108,13 +108,48 @@ fn main() -> eframe::Result<()> {
         }
         return Ok(());
     }
+    // Headless check: `vmap-studio-rs --import-file-test <file>` imports
+    // an SVG / VSDX / VSSX / AI / EPS / PDF file and prints the result.
+    if args.len() >= 3 && args[1] == "--import-file-test" {
+        let path = std::path::Path::new(&args[2]);
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let result = match ext.as_str() {
+            "svg" => std::fs::read_to_string(path).map_err(|e| e.to_string())
+                .and_then(|t| diagram::import::import_svg(&t, &name)),
+            "vsdx" => std::fs::read(path).map_err(|e| e.to_string())
+                .and_then(|b| diagram::import::import_vsdx(&b, &name)),
+            "vssx" | "vssm" => std::fs::read(path).map_err(|e| e.to_string())
+                .and_then(|b| diagram::import::import_stencil(&b, &name)),
+            "ai" | "eps" | "pdf" => std::fs::read(path).map_err(|e| e.to_string())
+                .and_then(|b| diagram::import::import_vector_bytes(&b, &name)),
+            _ => Err(format!("unsupported ext .{ext}")),
+        };
+        match result {
+            Ok(out) => {
+                for p in &out.pages {
+                    println!("page={:?} {}x{} shapes={} connectors={}",
+                             p.name, p.width, p.height, p.shapes.len(), p.connectors.len());
+                    for sh in &p.shapes {
+                        println!("  shape {:?} kind={} at {:.0},{:.0} {}x{} text={:?}",
+                                 sh.name, sh.kind, sh.x, sh.y, sh.width, sh.height, sh.text);
+                    }
+                }
+                for r in &out.report { println!("report: {r}"); }
+            }
+            Err(e) => { println!("ERROR: {e}"); std::process::exit(1); }
+        }
+        return Ok(());
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 800.0])
-            .with_title("Drawing1 — vMAP-Studio 2.5"),
+            .with_title("Drawing1 — vMAP-Studio 2.6"),
         ..Default::default()
     };
-    eframe::run_native("vMAP-Studio 2.5", options, Box::new(|cc| {
+    eframe::run_native("vMAP-Studio 2.6", options, Box::new(|cc| {
         cc.egui_ctx.set_fonts(icon_fonts());
         Ok(Box::new(VmapApp::new()))
     }))

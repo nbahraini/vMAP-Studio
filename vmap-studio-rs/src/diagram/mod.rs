@@ -3,6 +3,7 @@
 //! rulers, page tabs and a status bar — the v2 default UI.
 
 pub mod ai;
+pub mod import;
 pub mod model;
 pub mod svg;
 pub mod textio;
@@ -249,6 +250,163 @@ impl DiagramApp {
         }
     }
 
+    // ------------------------------------------------------------ external import
+    /// File-picker for one import kind, then imports the chosen file.
+    pub fn import_dialog(&mut self, kind: &str) {
+        let (title, filter_name, exts): (&str, &str, &[&str]) = match kind {
+            "svg" => ("Import SVG", "SVG Vector", &["svg"]),
+            "vsdx" => ("Import Visio Drawing", "Visio Drawing", &["vsdx"]),
+            "stencil" => ("Import Visio Stencil / Shapes", "Visio Stencil", &["vssx", "vssm"]),
+            "vsd" => ("Import Legacy Visio Drawing", "Visio 2003-2010 Drawing", &["vsd"]),
+            "vector" => ("Import AI / EPS / PDF Vector", "Vector (AI, EPS, PDF)", &["ai", "eps", "pdf"]),
+            "dxf" => ("Import CAD Drawing", "CAD Drawing (DXF)", &["dxf"]),
+            _ => ("Import File", "All Importable Files",
+                  &["svg", "vsdx", "vssx", "vssm", "vsd", "ai", "eps", "pdf", "dxf"]),
+        };
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter(filter_name, exts)
+            .set_title(title)
+            .pick_file()
+        {
+            self.apply_import(&path);
+        }
+    }
+
+    /// Import any supported external file, dispatching on its extension.
+    pub fn apply_import(&mut self, path: &std::path::Path) {
+        let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "import".into());
+        let result: Result<import::ImportOutcome, String> = match ext.as_str() {
+            "dxf" => {
+                match std::fs::read_to_string(path) {
+                    Ok(text) => match dxf_to_svg(&text) {
+                        Some((svg, w, h, count)) => {
+                            self.backstage = None;
+                            self.insert_svg_shape("CAD Drawing", svg, w, h, false, &name);
+                            self.status = format!("CAD drawing imported ({count} entities from DXF).");
+                            return;
+                        }
+                        None => Err("no LINE / LWPOLYLINE / CIRCLE entities found in that DXF".into()),
+                    },
+                    Err(e) => Err(format!("could not open the file: {e}")),
+                }
+            }
+            "vsd" => {
+                match self.convert_vsd_via_libreoffice(path) {
+                    Ok(svg_text) => import::import_svg(&svg_text, &name),
+                    Err(e) => Err(e),
+                }
+            }
+            "svg" => {
+                match std::fs::read_to_string(path) {
+                    Ok(text) => import::import_svg(&text, &name),
+                    Err(e) => Err(format!("could not open the file: {e}")),
+                }
+            }
+            "vsdx" => {
+                match std::fs::read(path) {
+                    Ok(bytes) => import::import_vsdx(&bytes, &name),
+                    Err(e) => Err(format!("could not open the file: {e}")),
+                }
+            }
+            "vssx" | "vssm" => {
+                match std::fs::read(path) {
+                    Ok(bytes) => import::import_stencil(&bytes, &name),
+                    Err(e) => Err(format!("could not open the file: {e}")),
+                }
+            }
+            "ai" | "eps" | "pdf" => {
+                match std::fs::read(path) {
+                    Ok(bytes) => import::import_vector_bytes(&bytes, &name),
+                    Err(e) => Err(format!("could not open the file: {e}")),
+                }
+            }
+            _ => Err(format!("unsupported file type '.{ext}' — importable:                               SVG, VSDX, VSSX/VSSM, VSD, AI, EPS, PDF, DXF")),
+        };
+        match result {
+            Ok(outcome) => {
+                self.backstage = None;
+                let mut first_new_page: Option<usize> = None;
+                let mut inserted_ids: Vec<String> = Vec::new();
+                match outcome.mode {
+                    import::ImportMode::AppendPages => {
+                        for ip in outcome.pages {
+                            let mut page = model::Page::new(&ip.name);
+                            page.width = ip.width;
+                            page.height = ip.height;
+                            page.shapes = ip.shapes;
+                            page.connectors = ip.connectors;
+                            if first_new_page.is_none() {
+                                first_new_page = Some(self.doc.pages.len());
+                            }
+                            self.doc.pages.push(page);
+                        }
+                        if let Some(i) = first_new_page { self.doc.current = i; }
+                    }
+                    import::ImportMode::InsertShapes => {
+                        for ip in outcome.pages {
+                            let spot = self.insert_spot();
+                            for mut sh in ip.shapes {
+                                sh.x += spot.x - ip.width / 2.0;
+                                sh.y += spot.y - ip.height / 2.0;
+                                inserted_ids.push(sh.id.clone());
+                                self.doc.page_mut().shapes.push(sh);
+                            }
+                            for c in ip.connectors {
+                                self.doc.page_mut().connectors.push(c);
+                            }
+                        }
+                    }
+                }
+                if !inserted_ids.is_empty() { self.selection = inserted_ids; }
+                self.report = outcome.report;
+                self.report_open = !self.report.is_empty();
+                self.status = self.report.first().cloned()
+                    .unwrap_or_else(|| "Import complete.".into());
+            }
+            Err(e) => {
+                self.status = format!("Import failed: {e}");
+            }
+        }
+    }
+
+    /// Legacy binary .vsd has no native parser: convert it to SVG with
+    /// a locally installed LibreOffice, then import the SVG.
+    fn convert_vsd_via_libreoffice(&self, path: &std::path::Path)
+            -> Result<String, String> {
+        let candidates = ["soffice", "/usr/bin/soffice",
+                          "/opt/libreoffice/program/soffice",
+                          "C:\\Program Files\\LibreOffice\\program\\soffice.exe",
+                          "C:\\Program Files (x86)\\LibreOffice\\program\\soffice.exe"];
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        let outdir = std::env::temp_dir().join(format!("vmap-vsd-{stamp}"));
+        std::fs::create_dir_all(&outdir).map_err(|e| e.to_string())?;
+        let mut last_err = String::new();
+        for cand in candidates {
+            match std::process::Command::new(cand)
+                .args(["--headless", "--convert-to", "svg", "--outdir"])
+                .arg(&outdir).arg(path)
+                .output()
+            {
+                Ok(out) => {
+                    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let svg_path = outdir.join(format!("{stem}.svg"));
+                    if svg_path.exists() {
+                        return std::fs::read_to_string(&svg_path)
+                            .map_err(|e| e.to_string());
+                    }
+                    last_err = String::from_utf8_lossy(&out.stderr).into_owned();
+                }
+                Err(e) => { last_err = e.to_string(); }
+            }
+        }
+        Err(format!("legacy .vsd import needs LibreOffice installed (it converts the                      file to SVG first). Conversion did not succeed: {last_err}"))
+    }
+
     // ------------------------------------------------------------ main ui
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         self.poll_ai();
@@ -399,6 +557,18 @@ impl DiagramApp {
                             }
                         });
                         if ui.button("Ω\nSymbol…").clicked() { self.symbol_open = true; }
+                    });
+                    ribbon_group(ui, "Import", |ui| {
+                        ui.menu_button("\u{21e9}\nImport \u{25be}", |ui| {
+                            if ui.button("SVG Vector...").clicked() { self.import_dialog("svg"); ui.close_menu(); }
+                            if ui.button("Visio Drawing (VSDX)...").clicked() { self.import_dialog("vsdx"); ui.close_menu(); }
+                            if ui.button("Visio Shapes / Stencil (VSSX, VSSM)...").clicked() { self.import_dialog("stencil"); ui.close_menu(); }
+                            if ui.button("Legacy Visio (VSD)...").clicked() { self.import_dialog("vsd"); ui.close_menu(); }
+                            if ui.button("AI / EPS / PDF Vector...").clicked() { self.import_dialog("vector"); ui.close_menu(); }
+                            if ui.button("CAD Drawing (DXF)...").clicked() { self.import_dialog("dxf"); ui.close_menu(); }
+                            ui.separator();
+                            if ui.button("Any Importable File...").clicked() { self.import_dialog("any"); ui.close_menu(); }
+                        });
                     });
                     ribbon_group(ui, "AI + Data", |ui| {
                         if ui.button("✦\nAI Diagram…").clicked() {
@@ -1684,6 +1854,29 @@ fn arrow_head(painter: &egui::Painter, tip: egui::Pos2, dir: egui::Vec2, size: f
 
 fn draw_connector(painter: &egui::Painter, page: &model::Page, conn: &Connector,
                   to_screen: impl Fn(egui::Pos2) -> egui::Pos2) {
+    // Unglued connectors (e.g. imported from a VSDX file) draw from
+    // their stored points.
+    if page.shape(&conn.source_id).is_none() && page.shape(&conn.target_id).is_none()
+        && conn.points.len() >= 2 {
+        let stroke = egui::Stroke::new(conn.line_width, color(&conn.stroke));
+        let screen: Vec<egui::Pos2> = conn.points.iter()
+            .map(|p| to_screen(egui::pos2(p[0], p[1]))).collect();
+        painter.add(egui::Shape::line(screen.clone(), stroke));
+        let n = screen.len();
+        let last_dir = screen[n - 1] - screen[n - 2];
+        if conn.arrow_end {
+            arrow_head(painter, screen[n - 1], last_dir, 11.0, color(&conn.stroke));
+        }
+        if conn.arrow_start {
+            arrow_head(painter, screen[0], -last_dir, 11.0, color(&conn.stroke));
+        }
+        if !conn.label.is_empty() {
+            let mid = screen[n / 2];
+            painter.text(mid + egui::vec2(0.0, -6.0), egui::Align2::CENTER_CENTER,
+                         &conn.label, egui::FontId::proportional(10.0), egui::Color32::BLACK);
+        }
+        return;
+    }
     let (Some(a), Some(b)) = (page.shape(&conn.source_id), page.shape(&conn.target_id)) else {
         return;
     };
@@ -3565,6 +3758,7 @@ enum BackstageTab {
     Home,
     New,
     Open,
+    Import,
     Info,
     Print,
     Share,
@@ -3710,6 +3904,7 @@ impl DiagramApp {
             if bs_item(&mut sui, "Home", tab == BackstageTab::Home) { new_tab = Some(BackstageTab::Home); }
             if bs_item(&mut sui, "New", tab == BackstageTab::New) { new_tab = Some(BackstageTab::New); }
             if bs_item(&mut sui, "Open", tab == BackstageTab::Open) { new_tab = Some(BackstageTab::Open); }
+            if bs_item(&mut sui, "Import", tab == BackstageTab::Import) { new_tab = Some(BackstageTab::Import); }
             sui.separator();
             if bs_item(&mut sui, "Info", tab == BackstageTab::Info) { new_tab = Some(BackstageTab::Info); }
             if bs_item(&mut sui, "Save", false) { act_save = true; }
@@ -3730,6 +3925,7 @@ impl DiagramApp {
                     BackstageTab::Home => self.bs_home(ui),
                     BackstageTab::New => self.bs_new(ui),
                     BackstageTab::Open => self.bs_open(ui),
+                    BackstageTab::Import => self.bs_import(ui),
                     BackstageTab::Info => self.bs_info(ui),
                     BackstageTab::Print => self.bs_print(ui),
                     BackstageTab::Share => self.bs_share(ui),
@@ -3804,6 +4000,36 @@ impl DiagramApp {
         ui.label(egui::RichText::new("Recent").strong().size(15.0));
         ui.add_space(4.0);
         self.recents_list(ui, false);
+    }
+
+    fn bs_import(&mut self, ui: &mut egui::Ui) {
+        bs_heading(ui, "Import");
+        ui.label("Bring external drawings and vector artwork into this document.");
+        ui.add_space(8.0);
+        let mut kind: Option<&str> = None;
+        let entries: [(&str, &str, &str); 7] = [
+            ("svg", "SVG Vector (.svg)", "Imported as one scalable vector shape on the current page."),
+            ("vsdx", "Visio Drawing (.vsdx)", "Every page becomes a diagram page with editable shapes and connectors."),
+            ("stencil", "Visio Shapes / Stencil (.vssx, .vssm)", "All master shapes are laid out on a new page, ready to copy."),
+            ("vsd", "Legacy Visio (.vsd)", "Converted through a locally installed LibreOffice, then imported as vector artwork."),
+            ("vector", "Illustrator / EPS / PDF (.ai, .eps, .pdf)", "Vector paths imported as one scalable shape (no text or images)."),
+            ("dxf", "CAD Drawing (.dxf)", "LINE, LWPOLYLINE and CIRCLE entities imported as vector artwork."),
+            ("any", "Any importable file...", "Pick any of the supported file types."),
+        ];
+        for (k, title, desc) in entries {
+            ui.horizontal(|ui| {
+                if ui.add_sized([210.0, 30.0], egui::Button::new(title)).clicked() {
+                    kind = Some(k);
+                }
+                ui.label(desc);
+            });
+            ui.add_space(4.0);
+        }
+        ui.add_space(6.0);
+        ui.label("Tip: the same import options also live on the Insert ribbon, in the Import group.");
+        if let Some(k) = kind {
+            self.import_dialog(k);
+        }
     }
 
     fn bs_info(&mut self, ui: &mut egui::Ui) {
