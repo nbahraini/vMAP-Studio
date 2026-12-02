@@ -14,6 +14,11 @@ the second mode (top-left switch).
 
 ## What's ported
 
+- **Selection** — Ctrl+click (or Shift+click) toggles shapes in and
+  out of the selection; drag on empty canvas for a marquee selection
+  (left-to-right selects contained shapes, right-to-left selects
+  touching ones); Home → Editing → Select switches between Rectangle
+  Select and Lasso Select (freehand loop). Middle-mouse drag pans.
 - **Drag-and-drop** — drag stencils from the Shapes pane straight onto
   the canvas (with a ghost preview), or click a stencil, then click
   the canvas. Ribbon icons use bundled DejaVu Sans + Noto Sans

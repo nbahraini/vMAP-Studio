@@ -17,6 +17,12 @@ enum Tool {
     Text,
 }
 
+#[derive(PartialEq, Clone, Copy)]
+enum SelectMode {
+    Rect,
+    Lasso,
+}
+
 /// Style attributes carried by Copy Style / Format Painter and Quick Styles.
 #[derive(Clone)]
 pub struct StyleAttrs {
@@ -93,6 +99,10 @@ pub struct DiagramApp {
     replace_text: String,
     find_hits: Vec<String>,
     find_idx: usize,
+    select_mode: SelectMode,
+    marquee: Option<(egui::Pos2, egui::Pos2, bool)>,
+    lasso: Option<(Vec<egui::Pos2>, bool)>,
+    middle_pan_last: Option<egui::Pos2>,
     connect_from: Option<String>,
     placing: Option<Master>,
     search: String,
@@ -138,6 +148,8 @@ impl DiagramApp {
             show_conn_points: false,
             find_open: false, find_text: String::new(), replace_text: String::new(),
             find_hits: Vec::new(), find_idx: 0,
+            select_mode: SelectMode::Rect, marquee: None, lasso: None,
+            middle_pan_last: None,
             search: String::new(), pan: egui::Vec2::ZERO, zoom: 1.0,
             drag_map: None, resizing: None,
             editing: None, ribbon_tab: "Home".into(),
@@ -428,7 +440,17 @@ impl DiagramApp {
                              egui::FontId::proportional(9.5), ui.visuals().text_color());
             },
         );
-        response.response.clicked()
+        // dnd_drag_source only senses drags, so detect a click manually
+        // from the pointer state: a qualified click released inside
+        // this cell (egui clears press_origin on release, so use
+        // button_clicked + the release position).
+        let rect = response.response.rect;
+        let manual_click = ui.input(|i| {
+            let p = &i.pointer;
+            p.button_clicked(egui::PointerButton::Primary)
+                && p.latest_pos().map_or(false, |lp| rect.contains(lp))
+        });
+        response.response.clicked() || manual_click
     }
 
     fn props_pane(&mut self, ui: &mut egui::Ui) {
@@ -567,6 +589,27 @@ impl DiagramApp {
                 }
             }
         }
+        if let Some((start, current, _)) = self.marquee {
+            let r = egui::Rect::from_two_pos(
+                egui::pos2(origin.x + start.x * self.zoom, origin.y + start.y * self.zoom),
+                egui::pos2(origin.x + current.x * self.zoom, origin.y + current.y * self.zoom));
+            painter.rect_filled(r, 0.0,
+                egui::Color32::from_rgba_unmultiplied(0x6C, 0x8E, 0xBF, 45));
+            painter.rect_stroke(r, 0.0,
+                egui::Stroke::new(1.0, egui::Color32::from_rgb(0x6C, 0x8E, 0xBF)));
+        }
+        if let Some((pts, _)) = &self.lasso {
+            if pts.len() > 1 {
+                let accent = egui::Color32::from_rgb(0x6C, 0x8E, 0xBF);
+                let screen: Vec<egui::Pos2> = pts.iter()
+                    .map(|p| egui::pos2(origin.x + p.x * self.zoom,
+                                        origin.y + p.y * self.zoom))
+                    .collect();
+                painter.add(egui::Shape::line(screen.clone(), egui::Stroke::new(1.2, accent)));
+                painter.line_segment([screen[screen.len() - 1], screen[0]],
+                                      egui::Stroke::new(1.2, accent));
+            }
+        }
         // Text editing overlay
         if let Some(edit_id) = self.editing.clone() {
             if let Some(shape) = self.doc.page().shapes.iter().find(|s| s.id == edit_id).cloned() {
@@ -628,8 +671,13 @@ impl DiagramApp {
                         }
                     }
                 }
+                let mods = ui.ctx().input(|i| i.modifiers);
+                if mods.ctrl || mods.command {
+                    // Ctrl+click toggles selection on release; never drags.
+                    return;
+                }
                 if let Some(id) = self.hit_test(doc_pos) {
-                    let shift = ui.ctx().input(|i| i.modifiers.shift);
+                    let shift = mods.shift;
                     if !self.selection.contains(&id) && !shift {
                         self.selection = vec![id.clone()];
                     }
@@ -650,6 +698,18 @@ impl DiagramApp {
                         .filter(|s| ids.contains(&s.id))
                         .map(|s| (s.id.clone(), s.x, s.y)).collect();
                     self.drag_map = Some((doc_pos, starts));
+                } else if self.tool == Tool::Pointer && self.placing.is_none()
+                    && !self.format_armed && self.editing.is_none() {
+                    // Drag on empty canvas: marquee or lasso selection.
+                    let additive = mods.shift;
+                    match self.select_mode {
+                        SelectMode::Rect => {
+                            self.marquee = Some((doc_pos, doc_pos, additive));
+                        }
+                        SelectMode::Lasso => {
+                            self.lasso = Some((vec![doc_pos], additive));
+                        }
+                    }
                 }
             }
         }
@@ -671,13 +731,64 @@ impl DiagramApp {
                         }
                     }
                 }
+            } else if let Some((start, _, additive)) = self.marquee {
+                if let Some(pos) = pointer {
+                    self.marquee = Some((start, to_doc(pos), additive));
+                }
+            } else if let Some((pts, _)) = &mut self.lasso {
+                if let Some(pos) = pointer {
+                    let doc_pos = to_doc(pos);
+                    let far = pts.last()
+                        .map(|l| l.distance(doc_pos) > 3.0).unwrap_or(true);
+                    if far {
+                        pts.push(doc_pos);
+                    }
+                }
+            }
+        }
+        // Middle-mouse drag pans the page (left-drag selects now).
+        {
+            let (down, latest) = ui.ctx().input(|i| {
+                (i.pointer.button_down(egui::PointerButton::Middle),
+                 i.pointer.latest_pos())
+            });
+            if down {
+                if let (Some(last), Some(now)) = (self.middle_pan_last, latest) {
+                    self.pan += now - last;
+                }
+                self.middle_pan_last = latest;
             } else {
-                self.pan += delta;
+                self.middle_pan_last = None;
             }
         }
         if response.drag_stopped() {
             self.drag_map = None;
             self.resizing = None;
+            if let Some((start, current, additive)) = self.marquee.take() {
+                let r = egui::Rect::from_two_pos(start, current);
+                if r.width() > 2.0 || r.height() > 2.0 {
+                    let mut ids = self.shapes_in_rect(r, current.x >= start.x);
+                    if additive {
+                        for id in self.selection.clone() {
+                            if !ids.contains(&id) { ids.push(id); }
+                        }
+                    }
+                    self.selection = ids;
+                    self.status = format!("{} shape(s) selected.", self.selection.len());
+                }
+            }
+            if let Some((pts, additive)) = self.lasso.take() {
+                if pts.len() > 2 {
+                    let mut ids = self.shapes_in_polygon(&pts);
+                    if additive {
+                        for id in self.selection.clone() {
+                            if !ids.contains(&id) { ids.push(id); }
+                        }
+                    }
+                    self.selection = ids;
+                    self.status = format!("{} shape(s) selected.", self.selection.len());
+                }
+            }
         }
         if response.clicked() {
             if let Some(pos) = pointer {
@@ -726,7 +837,8 @@ impl DiagramApp {
                         }
                     }
                 } else {
-                    let shift = ui.ctx().input(|i| i.modifiers.shift);
+                    let mods = ui.ctx().input(|i| i.modifiers);
+                    let shift = mods.shift || mods.ctrl || mods.command;
                     match self.hit_test(doc_pos) {
                         Some(id) => {
                             if shift {
@@ -772,6 +884,8 @@ impl DiagramApp {
             self.placing = None;
             self.connect_from = None;
             self.editing = None;
+            self.marquee = None;
+            self.lasso = None;
         }
     }
 
@@ -1877,6 +1991,19 @@ impl DiagramApp {
                             ui.close_menu();
                         }
                         ui.separator();
+                        if ui.selectable_label(self.select_mode == SelectMode::Rect,
+                                               "▭ Rectangle Select").clicked() {
+                            self.select_mode = SelectMode::Rect;
+                            self.status = "Rectangle Select: drag a box on empty canvas. Left to right selects contained shapes; right to left selects touching shapes.".into();
+                            ui.close_menu();
+                        }
+                        if ui.selectable_label(self.select_mode == SelectMode::Lasso,
+                                               "Lasso Select").clicked() {
+                            self.select_mode = SelectMode::Lasso;
+                            self.status = "Lasso Select: drag a freehand loop around shapes.".into();
+                            ui.close_menu();
+                        }
+                        ui.separator();
                         ui.menu_button("Select by Type", |ui| {
                             let mut kinds: Vec<String> = Vec::new();
                             for s in &self.doc.page().shapes {
@@ -2010,4 +2137,58 @@ impl DiagramApp {
         }
         self.status = format!("Replaced in {count} shape(s).");
     }
+}
+
+// ==================================================== area selection
+impl DiagramApp {
+    fn shapes_in_rect(&self, r: egui::Rect, contain: bool) -> Vec<String> {
+        let page = self.doc.page();
+        let hidden: Vec<String> = page.layers.iter()
+            .filter(|l| !l.visible).map(|l| l.name.clone()).collect();
+        page.shapes.iter()
+            .filter(|s| {
+                if hidden.contains(&s.layer) {
+                    return false;
+                }
+                let sr = s.rect();
+                if contain { r.contains_rect(sr) } else { r.intersects(sr) }
+            })
+            .map(|s| s.id.clone())
+            .collect()
+    }
+
+    fn shapes_in_polygon(&self, pts: &[egui::Pos2]) -> Vec<String> {
+        let page = self.doc.page();
+        let hidden: Vec<String> = page.layers.iter()
+            .filter(|l| !l.visible).map(|l| l.name.clone()).collect();
+        page.shapes.iter()
+            .filter(|s| {
+                if hidden.contains(&s.layer) {
+                    return false;
+                }
+                let sr = s.rect();
+                point_in_polygon(sr.center(), pts)
+                    || [sr.left_top(), sr.right_top(), sr.right_bottom(), sr.left_bottom()]
+                        .iter().any(|c| point_in_polygon(*c, pts))
+            })
+            .map(|s| s.id.clone())
+            .collect()
+    }
+}
+
+/// Ray-casting point-in-polygon test.
+fn point_in_polygon(pt: egui::Pos2, poly: &[egui::Pos2]) -> bool {
+    let mut inside = false;
+    let mut j = poly.len().saturating_sub(1);
+    for i in 0..poly.len() {
+        let (xi, yi) = (poly[i].x, poly[i].y);
+        let (xj, yj) = (poly[j].x, poly[j].y);
+        if (yi > pt.y) != (yj > pt.y)
+            && pt.x < (xj - xi) * (pt.y - yi) / (yj - yi) + xi
+        {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
 }
