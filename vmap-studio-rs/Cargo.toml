@@ -1,6 +1,6 @@
 [package]
 name = "vmap-studio-rs"
-version = "2.6.0"
+version = "2.7.0"
 edition = "2021"
 description = "vMAP-Studio 2.0 — Rust port of the mind-mapping and Visio-compatible diagramming studio"
 license = "MIT"

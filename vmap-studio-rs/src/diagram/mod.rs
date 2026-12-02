@@ -257,11 +257,11 @@ impl DiagramApp {
             "svg" => ("Import SVG", "SVG Vector", &["svg"]),
             "vsdx" => ("Import Visio Drawing", "Visio Drawing", &["vsdx"]),
             "stencil" => ("Import Visio Stencil / Shapes", "Visio Stencil", &["vssx", "vssm"]),
-            "vsd" => ("Import Legacy Visio Drawing", "Visio 2003-2010 Drawing", &["vsd"]),
+            "vsd" => ("Import Legacy Visio Drawing / Stencil", "Visio 2003-2010 (VSD, VSS, VST)", &["vsd", "vss", "vst"]),
             "vector" => ("Import AI / EPS / PDF Vector", "Vector (AI, EPS, PDF)", &["ai", "eps", "pdf"]),
             "dxf" => ("Import CAD Drawing", "CAD Drawing (DXF)", &["dxf"]),
             _ => ("Import File", "All Importable Files",
-                  &["svg", "vsdx", "vssx", "vssm", "vsd", "ai", "eps", "pdf", "dxf"]),
+                  &["svg", "vsdx", "vssx", "vssm", "vsd", "vss", "vst", "ai", "eps", "pdf", "dxf"]),
         };
         if let Some(path) = rfd::FileDialog::new()
             .add_filter(filter_name, exts)
@@ -293,9 +293,20 @@ impl DiagramApp {
                     Err(e) => Err(format!("could not open the file: {e}")),
                 }
             }
-            "vsd" => {
+            "vsd" | "vss" | "vst" => {
                 match self.convert_vsd_via_libreoffice(path) {
-                    Ok(svg_text) => import::import_svg(&svg_text, &name),
+                    Ok(svg_text) => {
+                        let mut out = import::import_svg(&svg_text, &name);
+                        if ext == "vss" {
+                            if let Ok(o) = &mut out {
+                                o.report.insert(0, "Legacy stencil (.vss) converted through \
+                                    LibreOffice: its master shapes arrive as one vector sheet, \
+                                    not as separate stencil masters. For separate masters, open \
+                                    it in Visio and save as .vssx, then import that.".into());
+                            }
+                        }
+                        out
+                    }
                     Err(e) => Err(e),
                 }
             }
@@ -323,7 +334,7 @@ impl DiagramApp {
                     Err(e) => Err(format!("could not open the file: {e}")),
                 }
             }
-            _ => Err(format!("unsupported file type '.{ext}' — importable:                               SVG, VSDX, VSSX/VSSM, VSD, AI, EPS, PDF, DXF")),
+            _ => Err(format!("unsupported file type '.{ext}' — importable:                               SVG, VSDX, VSSX/VSSM, VSD/VSS/VST, AI, EPS, PDF, DXF")),
         };
         match result {
             Ok(outcome) => {
@@ -563,7 +574,7 @@ impl DiagramApp {
                             if ui.button("SVG Vector...").clicked() { self.import_dialog("svg"); ui.close_menu(); }
                             if ui.button("Visio Drawing (VSDX)...").clicked() { self.import_dialog("vsdx"); ui.close_menu(); }
                             if ui.button("Visio Shapes / Stencil (VSSX, VSSM)...").clicked() { self.import_dialog("stencil"); ui.close_menu(); }
-                            if ui.button("Legacy Visio (VSD)...").clicked() { self.import_dialog("vsd"); ui.close_menu(); }
+                            if ui.button("Legacy Visio (VSD, VSS, VST)...").clicked() { self.import_dialog("vsd"); ui.close_menu(); }
                             if ui.button("AI / EPS / PDF Vector...").clicked() { self.import_dialog("vector"); ui.close_menu(); }
                             if ui.button("CAD Drawing (DXF)...").clicked() { self.import_dialog("dxf"); ui.close_menu(); }
                             ui.separator();
@@ -4011,7 +4022,7 @@ impl DiagramApp {
             ("svg", "SVG Vector (.svg)", "Imported as one scalable vector shape on the current page."),
             ("vsdx", "Visio Drawing (.vsdx)", "Every page becomes a diagram page with editable shapes and connectors."),
             ("stencil", "Visio Shapes / Stencil (.vssx, .vssm)", "All master shapes are laid out on a new page, ready to copy."),
-            ("vsd", "Legacy Visio (.vsd)", "Converted through a locally installed LibreOffice, then imported as vector artwork."),
+            ("vsd", "Legacy Visio (.vsd, .vss, .vst)", "Converted through a locally installed LibreOffice, then imported as vector artwork. A .vss stencil arrives as one vector sheet."),
             ("vector", "Illustrator / EPS / PDF (.ai, .eps, .pdf)", "Vector paths imported as one scalable shape (no text or images)."),
             ("dxf", "CAD Drawing (.dxf)", "LINE, LWPOLYLINE and CIRCLE entities imported as vector artwork."),
             ("any", "Any importable file...", "Pick any of the supported file types."),

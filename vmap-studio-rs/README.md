@@ -86,7 +86,8 @@ the second mode (top-left switch).
   Visio drawings (.vsdx) with every page converted to editable
   shapes and connectors keeping their text, fill and line colours;
   Visio stencils/shapes (.vssx/.vssm) laid out on a new page; legacy
-  .vsd via a locally installed LibreOffice; Adobe Illustrator, EPS
+  .vsd/.vss/.vst via a locally installed LibreOffice (a .vss stencil
+  arrives as one vector sheet, not separate masters); Adobe Illustrator, EPS
   and PDF vector paths; and DXF. Every import ends with a short
   compatibility report (approximated arcs, master-only geometry,
   macros noted but never executed).
