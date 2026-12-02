@@ -34,6 +34,23 @@ the second mode (top-left switch).
   Front/Forward, Send to Back/Backward, Group/Ungroup) and Editing
   (Change Shape, Find & Replace, Layers, Select all/none/invert/by
   type). Multi-select with Shift+click; groups drag together.
+- **Full Visio Insert ribbon** — Pages (New Page, Duplicate Page
+  with connector remapping); Illustrations: Pictures (PNG/JPG/GIF/
+  BMP/ICO embedded into the document as base64 and rendered as
+  textures), Icons (insert any stencil master at the page centre),
+  Chart (bar chart whose values are edited in the Properties pane),
+  CAD Drawing (ASCII DXF import — LINE, LWPOLYLINE and CIRCLE
+  entities become one SVG shape, Y axis flipped); Diagram Parts:
+  Container and Container with Heading (transparent frames),
+  Callouts (rectangular, rounded, oval) and the Connector tool;
+  Links: a hyperlink on the selected shape, opened with
+  Ctrl+double-click or from the Properties pane; Text: Text Box and
+  Vertical Text Box, ScreenTip (hover tooltip on a shape), Object
+  (embeds a file reference — double-click opens the file), Field
+  (Page Number, Page Name, Date, Time and Document Title, computed
+  live when drawn) and Symbol (a 60-glyph picker inserted as text).
+  The AI Diagram / AI Modify / text import / Mermaid export tools
+  live on the same tab in an "AI + Data" group.
 - **Diagram editor** — all 94 stencil masters in 12 categories
   (Basic, Flowchart, BPMN, UML, Network, ERD, Electrical, P&ID, HVAC,
   Floor Plan, Rack, Storage/SAN) with the original SVG artwork rendered

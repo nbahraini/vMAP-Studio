@@ -103,6 +103,15 @@ pub struct DiagramApp {
     marquee: Option<(egui::Pos2, egui::Pos2, bool)>,
     lasso: Option<(Vec<egui::Pos2>, bool)>,
     middle_pan_last: Option<egui::Pos2>,
+    textures: std::collections::HashMap<String, egui::TextureHandle>,
+    icons_open: bool,
+    link_open: bool,
+    link_url: String,
+    tip_open: bool,
+    tip_text: String,
+    symbol_open: bool,
+    pending_text_vertical: bool,
+    insert_n: u32,
     connect_from: Option<String>,
     placing: Option<Master>,
     search: String,
@@ -150,6 +159,10 @@ impl DiagramApp {
             find_hits: Vec::new(), find_idx: 0,
             select_mode: SelectMode::Rect, marquee: None, lasso: None,
             middle_pan_last: None,
+            textures: std::collections::HashMap::new(),
+            icons_open: false, link_open: false, link_url: String::new(),
+            tip_open: false, tip_text: String::new(), symbol_open: false,
+            pending_text_vertical: false, insert_n: 0,
             search: String::new(), pan: egui::Vec2::ZERO, zoom: 1.0,
             drag_map: None, resizing: None,
             editing: None, ribbon_tab: "Home".into(),
@@ -274,25 +287,111 @@ impl DiagramApp {
                     if ui.button("🖼\nExport SVG").clicked() { self.export_svg_dialog(); }
                 }
                 "Insert" => {
-                    if ui.button("✦\nAI Diagram…").clicked() {
-                        self.ai_modify = false;
-                        self.ai_open = true;
-                    }
-                    if ui.button("✦\nAI Modify…").clicked() {
-                        self.ai_modify = true;
-                        self.ai_open = true;
-                    }
-                    if ui.button("⇥\nImport Text…").clicked() { self.import_open = true; }
-                    if ui.button("⇤\nExport Mermaid…").clicked() {
-                        self.export_text = textio::export_mermaid(&self.doc);
-                        self.export_open = true;
-                    }
-                    ui.separator();
-                    if ui.button("🗎\nNew Page").clicked() {
-                        let n = self.doc.pages.len() + 1;
-                        self.doc.pages.push(model::Page::new(&format!("Page {n}")));
-                        self.doc.current = self.doc.pages.len() - 1;
-                    }
+                    ribbon_group(ui, "Pages", |ui| {
+                        ui.menu_button("🗎\nNew Page ▾", |ui| {
+                            if ui.button("New Page").clicked() {
+                                self.new_page();
+                                ui.close_menu();
+                            }
+                            if ui.button("Duplicate Page").clicked() {
+                                self.duplicate_page();
+                                ui.close_menu();
+                            }
+                        });
+                    });
+                    ribbon_group(ui, "Illustrations", |ui| {
+                        if ui.button("🖼\nPictures").clicked() { self.insert_picture_dialog(); }
+                        if ui.button("▦\nIcons").clicked() { self.icons_open = true; }
+                        if ui.button("▥\nChart").clicked() { self.insert_chart(); }
+                        if ui.button("⌖\nCAD Drawing").clicked() { self.insert_cad_dialog(); }
+                    });
+                    ribbon_group(ui, "Diagram Parts", |ui| {
+                        ui.menu_button("▣\nContainer ▾", |ui| {
+                            if ui.button("Container").clicked() {
+                                self.insert_container(false);
+                                ui.close_menu();
+                            }
+                            if ui.button("Container with Heading").clicked() {
+                                self.insert_container(true);
+                                ui.close_menu();
+                            }
+                        });
+                        ui.menu_button("❑\nCallout ▾", |ui| {
+                            for (label, kind) in [("Rectangular Callout", "rect"),
+                                                  ("Rounded Callout", "round"),
+                                                  ("Oval Callout", "oval")] {
+                                if ui.button(label).clicked() {
+                                    self.insert_callout(kind);
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                        if ui.button("↗\nConnector").clicked() {
+                            self.tool = Tool::Connector;
+                            self.status = "Connector: click the first shape, then the target.".into();
+                        }
+                    });
+                    ribbon_group(ui, "Links", |ui| {
+                        let has_sel = !self.selection.is_empty();
+                        if ui.add_enabled(has_sel, egui::Button::new("☍\nLink…")).clicked() {
+                            self.link_url = self.selection.first()
+                                .and_then(|id| self.doc.page().shapes.iter().find(|s| &s.id == id))
+                                .and_then(|sh| ex_str(sh, "hyperlink").map(|v| v.to_string()))
+                                .unwrap_or_default();
+                            self.link_open = true;
+                        }
+                    });
+                    ribbon_group(ui, "Text", |ui| {
+                        ui.menu_button("A\nText Box ▾", |ui| {
+                            if ui.button("Text Box").clicked() {
+                                self.tool = Tool::Text;
+                                self.pending_text_vertical = false;
+                                ui.close_menu();
+                            }
+                            if ui.button("Vertical Text Box").clicked() {
+                                self.tool = Tool::Text;
+                                self.pending_text_vertical = true;
+                                ui.close_menu();
+                            }
+                        });
+                        let has_sel = !self.selection.is_empty();
+                        if ui.add_enabled(has_sel, egui::Button::new("?\nScreenTip…")).clicked() {
+                            self.tip_text = self.selection.first()
+                                .and_then(|id| self.doc.page().shapes.iter().find(|s| &s.id == id))
+                                .and_then(|sh| ex_str(sh, "screentip").map(|v| v.to_string()))
+                                .unwrap_or_default();
+                            self.tip_open = true;
+                        }
+                        if ui.button("❐\nObject").clicked() { self.insert_object_dialog(); }
+                        ui.menu_button("☰\nField ▾", |ui| {
+                            for (label, kind) in [("Page Number", "page_number"),
+                                                  ("Page Name", "page_name"),
+                                                  ("Date", "date"),
+                                                  ("Time", "time"),
+                                                  ("Document Title", "doc_title")] {
+                                if ui.button(label).clicked() {
+                                    self.insert_field(kind);
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                        if ui.button("Ω\nSymbol…").clicked() { self.symbol_open = true; }
+                    });
+                    ribbon_group(ui, "AI + Data", |ui| {
+                        if ui.button("✦\nAI Diagram…").clicked() {
+                            self.ai_modify = false;
+                            self.ai_open = true;
+                        }
+                        if ui.button("✦\nAI Modify…").clicked() {
+                            self.ai_modify = true;
+                            self.ai_open = true;
+                        }
+                        if ui.button("⇥\nImport Text…").clicked() { self.import_open = true; }
+                        if ui.button("⇤\nExport Mermaid…").clicked() {
+                            self.export_text = textio::export_mermaid(&self.doc);
+                            self.export_open = true;
+                        }
+                    });
                 }
                 "Design" => {
                     ui.vertical(|ui| {
@@ -462,6 +561,21 @@ impl DiagramApp {
         ui.text_edit_singleline(&mut shape.name);
         ui.label("Text");
         ui.text_edit_multiline(&mut shape.text);
+        if shape.extras.get("chart").is_some() {
+            ui.label("Chart values (comma-separated, 0-100)");
+            let mut vals = ex_str(shape, "chart_values").unwrap_or("").to_string();
+            if ui.text_edit_singleline(&mut vals).changed() {
+                let nums = parse_chart_values(&vals);
+                set_ex(shape, "chart_values", serde_json::json!(vals));
+                set_ex(shape, "svg", serde_json::json!(chart_svg(&nums)));
+            }
+        }
+        let link = ex_str(shape, "hyperlink").map(|v| v.to_string());
+        if let Some(url) = link {
+            if !url.is_empty() {
+                ui.hyperlink_to("Open hyperlink (or Ctrl+double-click the shape)", &url);
+            }
+        }
         ui.horizontal(|ui| {
             ui.label("Fill");
             let mut c = color(&shape.fill);
@@ -531,7 +645,7 @@ impl DiagramApp {
             self.pan = egui::Vec2::ZERO;
         }
         let origin = egui::pos2(area.min.x + ruler + 16.0, area.min.y + ruler + 16.0) + self.pan;
-        let page = self.doc.page();
+        let page = self.doc.page().clone();
         let page_rect = egui::Rect::from_min_size(origin, egui::vec2(page.width, page.height) * self.zoom);
         // page shadow + body
         painter.rect_filled(page_rect.translate(egui::vec2(4.0, 4.0)), 0.0,
@@ -559,13 +673,35 @@ impl DiagramApp {
         let hidden: Vec<String> = page.layers.iter().filter(|l| !l.visible).map(|l| l.name.clone()).collect();
         // Connectors first (under shapes)
         for conn in &page.connectors {
-            draw_connector(&painter, page, conn, to_screen);
+            draw_connector(&painter, &page, conn, to_screen);
         }
         // Shapes
         for shape in &page.shapes {
             if hidden.contains(&shape.layer) { continue; }
             let rect = shape_screen_rect(shape, origin, self.zoom);
-            draw_shape(&painter, shape, rect, &self.masters);
+            if shape.kind == "image" {
+                self.ensure_texture(ui.ctx(), shape);
+                match self.textures.get(&shape.id) {
+                    Some(tex) => {
+                        painter.image(tex.id(), rect,
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            egui::Color32::WHITE);
+                    }
+                    None => {
+                        painter.rect_filled(rect, 0.0, egui::Color32::from_rgb(0xEE, 0xEE, 0xEE));
+                        painter.text(rect.center(), egui::Align2::CENTER_CENTER, "Image",
+                                     egui::FontId::proportional(11.0), egui::Color32::DARK_GRAY);
+                    }
+                }
+                painter.rect_stroke(rect, 0.0,
+                    egui::Stroke::new(1.0, egui::Color32::from_rgb(0x99, 0x99, 0x99)));
+            } else if ex_str(shape, "field").is_some() {
+                let mut s = shape.clone();
+                s.text = self.field_value(ex_str(shape, "field").unwrap_or(""));
+                draw_shape(&painter, &s, rect, &self.masters);
+            } else {
+                draw_shape(&painter, shape, rect, &self.masters);
+            }
             if self.selection.contains(&shape.id) {
                 painter.rect_stroke(rect.expand(2.0), 0.0,
                     egui::Stroke::new(1.5, egui::Color32::from_rgb(0x1F, 0x6F, 0xD2)));
@@ -608,6 +744,24 @@ impl DiagramApp {
                 painter.add(egui::Shape::line(screen.clone(), egui::Stroke::new(1.2, accent)));
                 painter.line_segment([screen[screen.len() - 1], screen[0]],
                                       egui::Stroke::new(1.2, accent));
+            }
+        }
+        if response.hovered() && self.drag_map.is_none() && self.marquee.is_none()
+            && self.lasso.is_none() && self.editing.is_none() {
+            if let Some(pos) = ui.ctx().input(|i| i.pointer.hover_pos()) {
+                let doc_pos = egui::pos2((pos.x - origin.x) / self.zoom,
+                                         (pos.y - origin.y) / self.zoom);
+                if let Some(id) = self.hit_test(doc_pos) {
+                    let tip = page.shapes.iter().find(|s| s.id == id)
+                        .and_then(|s| ex_str(s, "screentip")).map(|v| v.to_string());
+                    if let Some(tip) = tip {
+                        if !tip.is_empty() {
+                            egui::show_tooltip_at_pointer(ui.ctx(),
+                                egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("screentip_layer")),
+                                egui::Id::new("screentip"), |ui| { ui.label(&tip); });
+                        }
+                    }
+                }
             }
         }
         // Text editing overlay
@@ -654,7 +808,26 @@ impl DiagramApp {
                 let doc_pos = to_doc(pos);
                 if let Some(id) = self.hit_test(doc_pos) {
                     self.selection = vec![id.clone()];
-                    self.editing = Some(id);
+                    let shape = self.doc.page().shapes.iter().find(|s| s.id == id).cloned();
+                    let mut handled = false;
+                    if let Some(shape) = shape {
+                        if let Some(path) = ex_str(&shape, "object_path").map(|v| v.to_string()) {
+                            open_file_default(&path);
+                            self.status = "Opened the embedded object file.".into();
+                            handled = true;
+                        } else if ui.ctx().input(|i| i.modifiers.ctrl || i.modifiers.command) {
+                            if let Some(url) = ex_str(&shape, "hyperlink").map(|v| v.to_string()) {
+                                if !url.is_empty() {
+                                    ui.ctx().open_url(egui::OpenUrl::new_tab(&url));
+                                    self.status = format!("Opened link {url}");
+                                    handled = true;
+                                }
+                            }
+                        }
+                    }
+                    if !handled {
+                        self.editing = Some(id);
+                    }
                 }
             }
         } else if response.drag_started() {
@@ -812,6 +985,10 @@ impl DiagramApp {
                     shape.text = "Text".into();
                     shape.fill = "none".into();
                     shape.stroke = "none".into();
+                    if self.pending_text_vertical {
+                        set_ex(&mut shape, "vertical", serde_json::json!(true));
+                        self.pending_text_vertical = false;
+                    }
                     let id = shape.id.clone();
                     self.doc.page_mut().shapes.push(shape);
                     self.selection = vec![id.clone()];
@@ -1063,6 +1240,95 @@ impl DiagramApp {
                 });
             self.ai_open = open;
         }
+        if self.icons_open {
+            let mut open = self.icons_open;
+            let mut picked: Option<Master> = None;
+            egui::Window::new("Insert Icon").open(&mut open)
+                .default_size(egui::vec2(430.0, 420.0)).show(ctx, |ui| {
+                    ui.label("Pick a shape to insert at the centre of the page:");
+                    let masters = self.masters.clone();
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        for m in &masters {
+                            if ui.button(format!("{} — {}", m.category, m.name)).clicked() {
+                                picked = Some(m.clone());
+                            }
+                        }
+                    });
+                });
+            self.icons_open = open && self.icons_open;
+            if let Some(m) = picked {
+                let at = self.insert_spot();
+                self.place_master(&m, at);
+                self.icons_open = false;
+            }
+        }
+        if self.link_open {
+            let mut open = self.link_open;
+            egui::Window::new("Insert Link").open(&mut open).show(ctx, |ui| {
+                ui.label("Hyperlink for the selected shape.");
+                ui.label("Open it later with Ctrl+double-click on the shape.");
+                ui.text_edit_singleline(&mut self.link_url);
+                ui.horizontal(|ui| {
+                    if ui.button("Apply").clicked() {
+                        if let Some(id) = self.selection.first().cloned() {
+                            if let Some(sh) = self.doc.page_mut().shapes.iter_mut()
+                                .find(|x| x.id == id) {
+                                set_ex(sh, "hyperlink", serde_json::json!(self.link_url));
+                            }
+                            self.status = "Link set on the selected shape.".into();
+                        }
+                        self.link_open = false;
+                    }
+                    if ui.button("Cancel").clicked() { self.link_open = false; }
+                });
+            });
+            self.link_open = open && self.link_open;
+        }
+        if self.tip_open {
+            let mut open = self.tip_open;
+            egui::Window::new("ScreenTip").open(&mut open).show(ctx, |ui| {
+                ui.label("Text shown when the pointer hovers over the selected shape:");
+                ui.text_edit_singleline(&mut self.tip_text);
+                ui.horizontal(|ui| {
+                    if ui.button("Apply").clicked() {
+                        if let Some(id) = self.selection.first().cloned() {
+                            if let Some(sh) = self.doc.page_mut().shapes.iter_mut()
+                                .find(|x| x.id == id) {
+                                set_ex(sh, "screentip", serde_json::json!(self.tip_text));
+                            }
+                            self.status = "ScreenTip set on the selected shape.".into();
+                        }
+                        self.tip_open = false;
+                    }
+                    if ui.button("Cancel").clicked() { self.tip_open = false; }
+                });
+            });
+            self.tip_open = open && self.tip_open;
+        }
+        if self.symbol_open {
+            let mut open = self.symbol_open;
+            let mut picked: Option<String> = None;
+            egui::Window::new("Insert Symbol").open(&mut open).show(ctx, |ui| {
+                ui.label("Pick a symbol to insert as text:");
+                let symbols = ["©","®","™","°","·","•","…","§","¶","†","‡","✓","✗",
+                               "★","☆","♥","♠","♣","♦","●","■","▲","▼","▶","◀",
+                               "←","→","↑","↓","↔","↕","∞","±","×","÷","≤","≥",
+                               "≠","≈","√","π","Ω","α","β","γ","λ","Σ","Δ",
+                               "€","£","¥","¢","¼","½","¾","«","»","‹","›"];
+                ui.horizontal_wrapped(|ui| {
+                    for sym in symbols {
+                        if ui.button(egui::RichText::new(sym).size(18.0)).clicked() {
+                            picked = Some(sym.to_string());
+                        }
+                    }
+                });
+            });
+            self.symbol_open = open && self.symbol_open;
+            if let Some(sym) = picked {
+                self.insert_symbol(&sym);
+                self.symbol_open = false;
+            }
+        }
         if self.import_open {
             let mut open = self.import_open;
             egui::Window::new("Import Text Diagram").open(&mut open).show(ctx, |ui| {
@@ -1187,7 +1453,7 @@ fn draw_shape(painter: &egui::Painter, shape: &Shape, rect: egui::Rect, _masters
     if label.is_empty() {
         return;
     }
-    if shape.kind == "svg" {
+    if shape.kind == "svg" && !ex_bool(shape, "label_inside") {
         // SVG masters: label under the glyph, Visio-style.
         painter.text(egui::pos2(rect.center().x, rect.max.y + 8.0),
                      egui::Align2::CENTER_CENTER, &label,
@@ -1207,7 +1473,13 @@ fn draw_shape_text(painter: &egui::Painter, rect: egui::Rect, shape: &Shape, lab
     let text_color = color(ex_str(shape, "text_color").unwrap_or("#000000"));
     if ex_bool(shape, "vertical") {
         let galley = painter.layout_no_wrap(label.replace('\n', " "), font, text_color);
-        let mut text_shape = egui::epaint::TextShape::new(rect.center(), galley, text_color);
+        // TextShape rotates around its pos (the galley's top-left corner):
+        // for -90 degrees a galley point (x, y) lands at pos + (y, -x), so
+        // offset pos to keep the rotated text centred on the shape.
+        let gs = galley.size();
+        let pos = egui::pos2(rect.center().x - gs.y / 2.0,
+                             rect.center().y + gs.x / 2.0);
+        let mut text_shape = egui::epaint::TextShape::new(pos, galley, text_color);
         text_shape.angle = -std::f32::consts::FRAC_PI_2;
         painter.add(egui::Shape::Text(text_shape));
         return;
@@ -2191,4 +2463,479 @@ fn point_in_polygon(pt: egui::Pos2, poly: &[egui::Pos2]) -> bool {
         j = i;
     }
     inside
+}
+
+// ==================================================== Insert tools
+impl DiagramApp {
+    fn new_page(&mut self) {
+        let n = self.doc.pages.len() + 1;
+        self.doc.pages.push(model::Page::new(&format!("Page {n}")));
+        self.doc.current = self.doc.pages.len() - 1;
+        self.selection.clear();
+        self.status = format!("New page added ({} pages).", self.doc.pages.len());
+    }
+
+    fn duplicate_page(&mut self) {
+        let mut page = self.doc.page().clone();
+        let mut remap: std::collections::HashMap<String, String> = Default::default();
+        for s in &mut page.shapes {
+            let new_id = next_id("shape");
+            remap.insert(s.id.clone(), new_id.clone());
+            s.id = new_id;
+        }
+        for c in &mut page.connectors {
+            c.id = next_id("conn");
+            if let Some(n) = remap.get(&c.source_id) { c.source_id = n.clone(); }
+            if let Some(n) = remap.get(&c.target_id) { c.target_id = n.clone(); }
+        }
+        page.name = format!("Copy of {}", page.name);
+        let at = self.doc.current + 1;
+        self.doc.pages.insert(at, page);
+        self.doc.current = at;
+        self.selection.clear();
+        self.status = "Page duplicated.".into();
+    }
+
+    /// Centre of the current page, staggered so repeated inserts don't
+    /// stack exactly on top of each other.
+    fn insert_spot(&mut self) -> egui::Pos2 {
+        let off = (self.insert_n % 6) as f32 * 28.0;
+        self.insert_n += 1;
+        let page = self.doc.page();
+        egui::pos2((page.width / 2.0 + off).min(page.width - 60.0),
+                   (page.height / 2.0 + off).min(page.height - 40.0))
+    }
+
+    fn insert_svg_shape(&mut self, name: &str, svg: String, w: f32, h: f32,
+                        label_inside: bool, text: &str) -> String {
+        let spot = self.insert_spot();
+        let mut shape = Shape::new(next_id("shape"), "svg",
+                                   spot.x - w / 2.0, spot.y - h / 2.0, w, h);
+        shape.name = name.into();
+        shape.text = text.into();
+        shape.fill = "none".into();
+        shape.stroke = "none".into();
+        let mut ex = serde_json::json!({ "svg": svg });
+        if label_inside {
+            ex["label_inside"] = serde_json::json!(true);
+        }
+        shape.extras = ex;
+        let id = shape.id.clone();
+        self.doc.page_mut().shapes.push(shape);
+        self.selection = vec![id.clone()];
+        id
+    }
+
+    fn insert_container(&mut self, heading: bool) {
+        let band = if heading {
+            "<rect x=\"1\" y=\"1\" width=\"398\" height=\"34\" fill=\"#dae8fc\" stroke=\"#6c8ebf\" stroke-width=\"2\"/>"
+        } else { "" };
+        let svg = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 400 260\">\
+             <rect x=\"1\" y=\"1\" width=\"398\" height=\"258\" fill=\"none\" stroke=\"#6c8ebf\" stroke-width=\"2\"/>{band}</svg>");
+        self.insert_svg_shape("Container", svg, 400.0, 260.0, true, "Container");
+        self.status = "Container inserted. Drag shapes inside it; resize it to fit.".into();
+    }
+
+    fn insert_callout(&mut self, kind: &str) {
+        let (body, name) = match kind {
+            "round" => ("<rect x=\"30\" y=\"5\" width=\"180\" height=\"90\" rx=\"14\" fill=\"#fff2cc\" stroke=\"#d6b656\" stroke-width=\"1.5\"/>", "Rounded Callout"),
+            "oval" => ("<ellipse cx=\"120\" cy=\"50\" rx=\"90\" ry=\"45\" fill=\"#fff2cc\" stroke=\"#d6b656\" stroke-width=\"1.5\"/>", "Oval Callout"),
+            _ => ("<rect x=\"30\" y=\"5\" width=\"180\" height=\"90\" fill=\"#fff2cc\" stroke=\"#d6b656\" stroke-width=\"1.5\"/>", "Rectangular Callout"),
+        };
+        let svg = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 220 130\">{body}\
+             <polygon points=\"60,95 95,95 45,125\" fill=\"#fff2cc\"/>\
+             <path d=\"M60 95 L45 125 L95 95\" fill=\"none\" stroke=\"#d6b656\" stroke-width=\"1.5\"/></svg>");
+        self.insert_svg_shape(name, svg, 220.0, 130.0, true, "Callout");
+        self.status = format!("{name} inserted.");
+    }
+
+    fn insert_chart(&mut self) {
+        let values = vec![42.0, 68.0, 35.0, 80.0, 55.0];
+        let id = self.insert_svg_shape("Chart", chart_svg(&values), 300.0, 200.0, false, "Chart");
+        if let Some(s) = self.doc.page_mut().shapes.iter_mut().find(|s| s.id == id) {
+            set_ex(s, "chart", serde_json::json!(true));
+            set_ex(s, "chart_values", serde_json::json!("42,68,35,80,55"));
+        }
+        self.status = "Chart inserted. Edit its values in the Properties pane.".into();
+    }
+
+    fn insert_picture_dialog(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Images", &["png", "jpg", "jpeg", "gif", "bmp", "ico"])
+            .set_title("Insert Picture").pick_file() else { return };
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Picture".into());
+        match std::fs::read(&path) {
+            Ok(bytes) => match image::load_from_memory(&bytes) {
+                Ok(img) => {
+                    let (iw, ih) = (img.width() as f32, img.height() as f32);
+                    let scale = (340.0 / iw).min(260.0 / ih).min(1.0);
+                    let (w, h) = ((iw * scale).max(20.0), (ih * scale).max(20.0));
+                    let spot = self.insert_spot();
+                    let mut shape = Shape::new(next_id("shape"), "image",
+                                               spot.x - w / 2.0, spot.y - h / 2.0, w, h);
+                    shape.name = name;
+                    shape.fill = "none".into();
+                    shape.stroke = "none".into();
+                    shape.extras = serde_json::json!({ "image_b64": b64_encode(&bytes) });
+                    let id = shape.id.clone();
+                    self.doc.page_mut().shapes.push(shape);
+                    self.selection = vec![id];
+                    self.status = "Picture inserted.".into();
+                }
+                Err(e) => { self.status = format!("Could not read that image: {e}"); }
+            },
+            Err(e) => { self.status = format!("Could not open the file: {e}"); }
+        }
+    }
+
+    fn insert_object_dialog(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Insert Object").pick_file() else { return };
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Object".into());
+        let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 120\">\
+                   <rect x=\"15\" y=\"5\" width=\"70\" height=\"110\" fill=\"#ffffff\" stroke=\"#666666\" stroke-width=\"2\"/>\
+                   <path d=\"M60 5 L85 30 L60 30 Z\" fill=\"#dddddd\" stroke=\"#666666\" stroke-width=\"1.5\"/>\
+                   <line x1=\"28\" y1=\"55\" x2=\"72\" y2=\"55\" stroke=\"#999999\" stroke-width=\"3\"/>\
+                   <line x1=\"28\" y1=\"72\" x2=\"72\" y2=\"72\" stroke=\"#999999\" stroke-width=\"3\"/>\
+                   <line x1=\"28\" y1=\"89\" x2=\"60\" y2=\"89\" stroke=\"#999999\" stroke-width=\"3\"/></svg>"
+            .to_string();
+        let id = self.insert_svg_shape("Object", svg, 100.0, 120.0, false, &name);
+        if let Some(s) = self.doc.page_mut().shapes.iter_mut().find(|s| s.id == id) {
+            set_ex(s, "object_path",
+                      serde_json::json!(path.to_string_lossy().into_owned()));
+            set_ex(s, "object_name", serde_json::json!(name));
+        }
+        self.status = "Object inserted. Double-click it to open the file.".into();
+    }
+
+    fn insert_cad_dialog(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("CAD Drawing (DXF)", &["dxf"])
+            .set_title("Insert CAD Drawing").pick_file() else { return };
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "CAD Drawing".into());
+        match std::fs::read_to_string(&path) {
+            Ok(text) => match dxf_to_svg(&text) {
+                Some((svg, w, h, count)) => {
+                    self.insert_svg_shape("CAD Drawing", svg, w, h, false, &name);
+                    self.status = format!("CAD drawing inserted ({count} entities from DXF).");
+                }
+                None => {
+                    self.status = "No LINE / LWPOLYLINE / CIRCLE entities found in that DXF.".into();
+                }
+            },
+            Err(e) => { self.status = format!("Could not open the file: {e}"); }
+        }
+    }
+
+    fn insert_field(&mut self, kind: &str) {
+        let spot = self.insert_spot();
+        let mut shape = Shape::new(next_id("shape"), "text",
+                                   spot.x - 90.0, spot.y - 18.0, 180.0, 36.0);
+        shape.name = format!("Field: {kind}");
+        shape.fill = "none".into();
+        shape.stroke = "none".into();
+        shape.font_size = 13.0;
+        set_ex(&mut shape, "field", serde_json::json!(kind));
+        shape.text = self.field_value(kind);
+        let id = shape.id.clone();
+        self.doc.page_mut().shapes.push(shape);
+        self.selection = vec![id];
+        self.status = "Field inserted. Its value updates automatically.".into();
+    }
+
+    fn insert_symbol(&mut self, sym: &str) {
+        let spot = self.insert_spot();
+        let mut shape = Shape::new(next_id("shape"), "text",
+                                   spot.x - 30.0, spot.y - 30.0, 60.0, 60.0);
+        shape.name = format!("Symbol {sym}");
+        shape.text = sym.into();
+        shape.fill = "none".into();
+        shape.stroke = "none".into();
+        shape.font_size = 30.0;
+        let id = shape.id.clone();
+        self.doc.page_mut().shapes.push(shape);
+        self.selection = vec![id];
+        self.status = "Symbol inserted.".into();
+    }
+
+    fn field_value(&self, kind: &str) -> String {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs()).unwrap_or(0);
+        match kind {
+            "page_number" => format!("Page {}", self.doc.current + 1),
+            "page_name" => self.doc.page().name.clone(),
+            "doc_title" => self.doc.title.clone(),
+            "date" => {
+                let (y, m, d) = civil_from_days((now / 86400) as i64);
+                format!("{y:04}-{m:02}-{d:02}")
+            }
+            "time" => {
+                let t = now % 86400;
+                format!("{:02}:{:02} UTC", t / 3600, (t % 3600) / 60)
+            }
+            _ => String::new(),
+        }
+    }
+
+    fn ensure_texture(&mut self, ctx: &egui::Context, shape: &Shape) {
+        if self.textures.contains_key(&shape.id) { return; }
+        let Some(b64) = ex_str(shape, "image_b64") else { return };
+        let Some(bytes) = b64_decode(b64) else { return };
+        if let Ok(img) = image::load_from_memory(&bytes) {
+            let rgba = img.to_rgba8();
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            let ci = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+            let tex = ctx.load_texture(format!("img-{}", shape.id), ci,
+                                       egui::TextureOptions::LINEAR);
+            self.textures.insert(shape.id.clone(), tex);
+        }
+    }
+}
+
+fn parse_chart_values(text: &str) -> Vec<f32> {
+    text.split(',').filter_map(|v| v.trim().parse::<f32>().ok())
+        .map(|v| v.clamp(0.0, 100.0)).collect()
+}
+
+fn chart_svg(values: &[f32]) -> String {
+    let colors = ["#6c8ebf", "#82b366", "#d79b00", "#b85450", "#9673a6", "#6a9fb5"];
+    let mut bars = String::new();
+    if !values.is_empty() {
+        let slot = 255.0 / values.len() as f32;
+        for (i, v) in values.iter().enumerate() {
+            let h = v / 100.0 * 148.0;
+            let x = 32.0 + i as f32 * slot + slot * 0.2;
+            bars.push_str(&format!(
+                "<rect x=\"{x:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{h:.1}\" fill=\"{}\"/>",
+                168.0 - h, slot * 0.6, colors[i % colors.len()]));
+        }
+    }
+    format!("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 300 200\">{bars}\
+             <line x1=\"28\" y1=\"18\" x2=\"28\" y2=\"168\" stroke=\"#666666\" stroke-width=\"1.5\"/>\
+             <line x1=\"28\" y1=\"168\" x2=\"288\" y2=\"168\" stroke=\"#666666\" stroke-width=\"1.5\"/></svg>")
+}
+
+enum Prim {
+    Seg(f32, f32, f32, f32),
+    Poly(Vec<(f32, f32)>, bool),
+    Circle(f32, f32, f32),
+}
+
+/// Minimal ASCII DXF reader: LINE, LWPOLYLINE and CIRCLE entities become
+/// one SVG shape, scaled to fit, with the Y axis flipped (DXF is Y-up).
+fn dxf_to_svg(text: &str) -> Option<(String, f32, f32, usize)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut entities: Vec<(String, Vec<(i32, String)>)> = Vec::new();
+    let mut i = 0;
+    while i + 1 < lines.len() {
+        let code: i32 = lines[i].trim().parse().unwrap_or(-1);
+        let val = lines[i + 1].trim().to_string();
+        if code == 0 {
+            entities.push((val, Vec::new()));
+        } else if let Some(last) = entities.last_mut() {
+            last.1.push((code, val));
+        }
+        i += 2;
+    }
+    let get = |pairs: &Vec<(i32, String)>, code: i32| -> Option<f32> {
+        pairs.iter().find(|(c, _)| *c == code)
+            .and_then(|(_, v)| v.parse::<f32>().ok())
+    };
+    let mut prims: Vec<Prim> = Vec::new();
+    for (kind, pairs) in &entities {
+        match kind.as_str() {
+            "LINE" => {
+                if let (Some(x1), Some(y1), Some(x2), Some(y2)) =
+                    (get(pairs, 10), get(pairs, 20), get(pairs, 11), get(pairs, 21)) {
+                    prims.push(Prim::Seg(x1, y1, x2, y2));
+                }
+            }
+            "LWPOLYLINE" => {
+                let mut pts: Vec<(f32, f32)> = Vec::new();
+                let mut cur: Option<f32> = None;
+                for (c, v) in pairs {
+                    if *c == 10 { cur = v.parse::<f32>().ok(); }
+                    if *c == 20 {
+                        if let (Some(x), Ok(y)) = (cur, v.parse::<f32>()) {
+                            pts.push((x, y));
+                        }
+                    }
+                }
+                let closed = get(pairs, 70).map(|f| f as i32 & 1 == 1).unwrap_or(false);
+                if pts.len() > 1 { prims.push(Prim::Poly(pts, closed)); }
+            }
+            "CIRCLE" => {
+                if let (Some(cx), Some(cy), Some(r)) =
+                    (get(pairs, 10), get(pairs, 20), get(pairs, 40)) {
+                    prims.push(Prim::Circle(cx, cy, r));
+                }
+            }
+            _ => {}
+        }
+    }
+    if prims.is_empty() { return None; }
+    let (mut minx, mut miny) = (f32::MAX, f32::MAX);
+    let (mut maxx, mut maxy) = (f32::MIN, f32::MIN);
+    let mut grow = |x: f32, y: f32| {
+        minx = minx.min(x); miny = miny.min(y);
+        maxx = maxx.max(x); maxy = maxy.max(y);
+    };
+    for p in &prims {
+        match p {
+            Prim::Seg(x1, y1, x2, y2) => { grow(*x1, *y1); grow(*x2, *y2); }
+            Prim::Poly(pts, _) => { for (x, y) in pts { grow(*x, *y); } }
+            Prim::Circle(cx, cy, r) => { grow(cx - r, cy - r); grow(cx + r, cy + r); }
+        }
+    }
+    let (bw, bh) = ((maxx - minx).max(1.0), (maxy - miny).max(1.0));
+    let scale = (560.0 / bw).min(400.0 / bh);
+    let (w, h) = (bw * scale, bh * scale);
+    let tx = |x: f32| (x - minx) * scale;
+    let ty = |y: f32| (maxy - y) * scale;
+    let mut body = String::new();
+    for p in &prims {
+        match p {
+            Prim::Seg(x1, y1, x2, y2) => body.push_str(&format!(
+                "<path d=\"M {:.1} {:.1} L {:.1} {:.1}\" fill=\"none\" stroke=\"#333333\" stroke-width=\"1.5\"/>",
+                tx(*x1), ty(*y1), tx(*x2), ty(*y2))),
+            Prim::Poly(pts, closed) => {
+                let points: Vec<String> = pts.iter()
+                    .map(|(x, y)| format!("{:.1},{:.1}", tx(*x), ty(*y))).collect();
+                let tag = if *closed { "polygon" } else { "polyline" };
+                body.push_str(&format!(
+                    "<{tag} points=\"{}\" fill=\"none\" stroke=\"#333333\" stroke-width=\"1.5\"/>",
+                    points.join(" ")));
+            }
+            Prim::Circle(cx, cy, r) => body.push_str(&format!(
+                "<circle cx=\"{:.1}\" cy=\"{:.1}\" r=\"{:.1}\" fill=\"none\" stroke=\"#333333\" stroke-width=\"1.5\"/>",
+                tx(*cx), ty(*cy), r * scale)),
+        }
+    }
+    let count = prims.len();
+    Some((format!("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {w:.1} {h:.1}\">{body}</svg>"),
+          w.max(40.0), h.max(40.0), count))
+}
+
+/// Days since 1970-01-01 -> (year, month, day), Howard Hinnant's algorithm.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+const B64_ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn b64_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(B64_ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(B64_ALPHABET[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { B64_ALPHABET[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { B64_ALPHABET[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+fn b64_decode(text: &str) -> Option<Vec<u8>> {
+    let mut vals: Vec<u8> = Vec::with_capacity(text.len());
+    for c in text.bytes() {
+        match c {
+            b'A'..=b'Z' => vals.push(c - b'A'),
+            b'a'..=b'z' => vals.push(c - b'a' + 26),
+            b'0'..=b'9' => vals.push(c - b'0' + 52),
+            b'+' => vals.push(62),
+            b'/' => vals.push(63),
+            b'=' => break,
+            b'\n' | b'\r' | b' ' | b'\t' => {}
+            _ => return None,
+        }
+    }
+    let mut out = Vec::with_capacity(vals.len() * 3 / 4);
+    for chunk in vals.chunks(4) {
+        if chunk.len() < 2 { break; }
+        let n = ((chunk[0] as u32) << 18) | ((chunk[1] as u32) << 12)
+            | ((*chunk.get(2).unwrap_or(&0) as u32) << 6) | *chunk.get(3).unwrap_or(&0) as u32;
+        out.push((n >> 16) as u8);
+        if chunk.len() > 2 { out.push((n >> 8) as u8); }
+        if chunk.len() > 3 { out.push(n as u8); }
+    }
+    Some(out)
+}
+
+fn open_file_default(path: &str) {
+    #[cfg(target_os = "windows")]
+    { let _ = std::process::Command::new("cmd").args(["/C", "start", "", path]).spawn(); }
+    #[cfg(target_os = "macos")]
+    { let _ = std::process::Command::new("open").arg(path).spawn(); }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    { let _ = std::process::Command::new("xdg-open").arg(path).spawn(); }
+}
+
+#[cfg(test)]
+mod insert_tests {
+    use super::*;
+
+    #[test]
+    fn b64_roundtrip() {
+        let data: Vec<u8> = (0u8..=255).collect();
+        let enc = b64_encode(&data);
+        assert_eq!(b64_decode(&enc).unwrap(), data);
+        assert_eq!(b64_encode(b"hi"), "aGk=");
+        assert_eq!(b64_decode("aGk=").unwrap(), b"hi".to_vec());
+    }
+
+    #[test]
+    fn civil_dates() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(20089), (2025, 1, 1));
+        assert_eq!(civil_from_days(20422), (2025, 11, 30));
+    }
+
+    #[test]
+    fn chart_svg_has_bars_and_axes() {
+        let svg = chart_svg(&[50.0, 100.0]);
+        assert_eq!(svg.matches("<rect").count(), 2);
+        assert!(svg.contains("<line"));
+        assert!(parse_chart_values("10, 20.5, x, 300").len() == 3);
+    }
+
+    #[test]
+    fn dxf_parses_line_circle_polyline() {
+        let dxf = "0\nSECTION\n2\nENTITIES\n\
+                   0\nLINE\n10\n0.0\n20\n0.0\n11\n100.0\n21\n50.0\n\
+                   0\nCIRCLE\n10\n50.0\n20\n25.0\n40\n10.0\n\
+                   0\nLWPOLYLINE\n70\n1\n10\n0.0\n20\n0.0\n10\n10.0\n20\n0.0\n10\n10.0\n20\n10.0\n\
+                   0\nENDSEC\n0\nEOF\n";
+        let (svg, w, h, count) = dxf_to_svg(dxf).expect("entities");
+        assert_eq!(count, 3);
+        assert!(svg.contains("<path"), "line -> path: {svg}");
+        assert!(svg.contains("<circle"), "circle: {svg}");
+        assert!(svg.contains("<polygon"), "closed polyline: {svg}");
+        assert!(w > 0.0 && h > 0.0);
+        assert!(dxf_to_svg("0\nEOF\n").is_none());
+    }
+
+    #[test]
+    fn png_decodes_with_image_crate() {
+        // 1x1 transparent PNG.
+        let b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let bytes = b64_decode(b64).unwrap();
+        let img = image::load_from_memory(&bytes).expect("png decode");
+        assert_eq!((img.width(), img.height()), (1, 1));
+    }
 }
