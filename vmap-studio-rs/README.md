@@ -67,12 +67,26 @@ the second mode (top-left switch).
   (bring your own Gemini API key).
 - **Text interchange** — Mermaid flowchart, PlantUML activity and
   Graphviz DOT import; Mermaid export.
+- **Charts with embedded data** — Insert ▸ Chart: column, bar, line
+  and pie charts whose data lives inside the shape (and the saved
+  document). Import from Excel (.xlsx/.xlsm), LibreOffice (.ods) or
+  CSV/TSV files — the first sheet's header row becomes series names
+  and its first column the categories — then double-click the chart
+  to edit the grid, switch type, or re-import; the chart redraws as
+  you type.
+- **File backstage + templates** — the File tab opens a Visio-style
+  backstage (Home / New / Open / Info / Save / Print / Share /
+  Export / Account / Feedback / Options) with recent and pinned
+  documents, plus an EdrawMax-style template gallery: 27 built-in
+  templates (flowchart, org chart, network, UML, BPMN, ERD, floor
+  plan, rack, timeline, pyramid, SWOT, Gantt, Kanban, mind map,
+  the fishbone family and more), searchable by name and category.
 - **Mind maps** — topic tree with balanced layout, inline editing,
   Tab/Enter/Del shortcuts, drag to offset topics, JSON save/load.
 
 Not yet ported (still available in v1): VSDX/VSD/VSSX file import and
-VSDX export, CSV/XLSX/SQLite data linking with data graphics, the
-Classic/Visio/EdrawMax Python UI modes, and templates.
+VSDX export, CSV/XLSX/SQLite data linking with data graphics, and the
+Classic/Visio/EdrawMax Python UI modes.
 
 ## Build
 

@@ -1,4 +1,4 @@
-//! vMAP-Studio 2.3 — Rust port.
+//! vMAP-Studio 2.5 — Rust port.
 //!
 //! Default UI mirrors Microsoft Visio (see the diagram editor): ribbon,
 //! Shapes pane, rulers, page tabs, status bar. The mind-map editor is
@@ -70,7 +70,7 @@ impl eframe::App for VmapApp {
         ctx.set_visuals(egui::Visuals::light());
         egui::TopBottomPanel::top("appbar").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("vMAP-Studio 2.3").strong().size(15.0));
+                ui.label(egui::RichText::new("vMAP-Studio 2.5").strong().size(15.0));
                 ui.separator();
                 if ui.selectable_label(self.mode == Mode::Diagram, "▦ Diagram").clicked() {
                     self.mode = Mode::Diagram;
@@ -94,13 +94,27 @@ impl eframe::App for VmapApp {
 }
 
 fn main() -> eframe::Result<()> {
+    // Headless check: `vmap-studio-rs --import-test <spreadsheet>` reads
+    // chart data from an .xlsx/.ods/.csv file and prints it.
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() >= 3 && args[1] == "--import-test" {
+        match diagram::read_spreadsheet(std::path::Path::new(&args[2])) {
+            Ok((data, sheet)) => println!(
+                "sheet={sheet} categories={:?} series={:?}", data.categories, data.series),
+            Err(e) => {
+                println!("ERROR: {e}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 800.0])
-            .with_title("Drawing1 — vMAP-Studio 2.3"),
+            .with_title("Drawing1 — vMAP-Studio 2.5"),
         ..Default::default()
     };
-    eframe::run_native("vMAP-Studio 2.3", options, Box::new(|cc| {
+    eframe::run_native("vMAP-Studio 2.5", options, Box::new(|cc| {
         cc.egui_ctx.set_fonts(icon_fonts());
         Ok(Box::new(VmapApp::new()))
     }))

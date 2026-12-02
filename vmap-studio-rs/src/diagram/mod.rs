@@ -112,6 +112,14 @@ pub struct DiagramApp {
     symbol_open: bool,
     pending_text_vertical: bool,
     insert_n: u32,
+    chart_editor: Option<ChartEditor>,
+    backstage: Option<BackstageTab>,
+    recents: Vec<RecentDoc>,
+    current_path: Option<String>,
+    template_search: String,
+    template_cat: String,
+    pinned_view: bool,
+    feedback_text: String,
     connect_from: Option<String>,
     placing: Option<Master>,
     search: String,
@@ -162,7 +170,10 @@ impl DiagramApp {
             textures: std::collections::HashMap::new(),
             icons_open: false, link_open: false, link_url: String::new(),
             tip_open: false, tip_text: String::new(), symbol_open: false,
-            pending_text_vertical: false, insert_n: 0,
+            pending_text_vertical: false, insert_n: 0, chart_editor: None,
+            backstage: None, recents: load_recents(), current_path: None,
+            template_search: String::new(), template_cat: "All".into(),
+            pinned_view: false, feedback_text: String::new(),
             search: String::new(), pan: egui::Vec2::ZERO, zoom: 1.0,
             drag_map: None, resizing: None,
             editing: None, ribbon_tab: "Home".into(),
@@ -203,7 +214,11 @@ impl DiagramApp {
         {
             match serde_json::to_string_pretty(&self.doc) {
                 Ok(text) => match std::fs::write(&path, text) {
-                    Ok(()) => self.status = format!("Saved {}", path.display()),
+                    Ok(()) => {
+                        self.status = format!("Saved {}", path.display());
+                        self.current_path = Some(path.to_string_lossy().into_owned());
+                        self.note_recent(&path);
+                    }
                     Err(e) => self.status = format!("Save failed: {e}"),
                 },
                 Err(e) => self.status = format!("Save failed: {e}"),
@@ -216,22 +231,7 @@ impl DiagramApp {
             .add_filter("vMAP Diagram", &["json"])
             .pick_file()
         {
-            match std::fs::read_to_string(&path) {
-                Ok(text) => match serde_json::from_str::<DiagramDocument>(&text) {
-                    Ok(mut doc) => {
-                        for m in &self.masters {
-                            if !doc.masters.iter().any(|x| x.id == m.id) {
-                                doc.masters.push(m.clone());
-                            }
-                        }
-                        self.doc = doc;
-                        self.selection.clear();
-                        self.status = format!("Opened {}", path.display());
-                    }
-                    Err(e) => self.status = format!("Open failed: {e}"),
-                },
-                Err(e) => self.status = format!("Open failed: {e}"),
-            }
+            self.open_path(&path);
         }
     }
 
@@ -252,6 +252,11 @@ impl DiagramApp {
     // ------------------------------------------------------------ main ui
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         self.poll_ai();
+        if self.backstage.is_some() {
+            egui::CentralPanel::default().show_inside(ui, |ui| self.backstage_ui(ui));
+            self.dialogs(ui.ctx());
+            return;
+        }
         egui::TopBottomPanel::top("ribbon").show_inside(ui, |ui| self.ribbon(ui));
         egui::TopBottomPanel::bottom("pagebar").show_inside(ui, |ui| self.page_bar(ui));
         egui::SidePanel::left("shapes_pane").resizable(true).default_width(215.0)
@@ -268,7 +273,11 @@ impl DiagramApp {
         ui.horizontal(|ui| {
             for tab in ["File", "Home", "Insert", "Design", "View"] {
                 if ui.selectable_label(self.ribbon_tab == tab, tab).clicked() {
-                    self.ribbon_tab = tab.to_string();
+                    if tab == "File" {
+                        self.backstage = Some(BackstageTab::Home);
+                    } else {
+                        self.ribbon_tab = tab.to_string();
+                    }
                 }
             }
             ui.separator();
@@ -302,7 +311,21 @@ impl DiagramApp {
                     ribbon_group(ui, "Illustrations", |ui| {
                         if ui.button("🖼\nPictures").clicked() { self.insert_picture_dialog(); }
                         if ui.button("▦\nIcons").clicked() { self.icons_open = true; }
-                        if ui.button("▥\nChart").clicked() { self.insert_chart(); }
+                        ui.menu_button("▥\nChart \u{25be}", |ui| {
+                            if ui.button("Column Chart").clicked() { self.insert_chart("column"); ui.close_menu(); }
+                            if ui.button("Bar Chart").clicked() { self.insert_chart("bar"); ui.close_menu(); }
+                            if ui.button("Line Chart").clicked() { self.insert_chart("line"); ui.close_menu(); }
+                            if ui.button("Pie Chart").clicked() { self.insert_chart("pie"); ui.close_menu(); }
+                            ui.separator();
+                            if ui.button("From Spreadsheet...").clicked() { self.insert_chart_dialog(); ui.close_menu(); }
+                            let chart_sel = self.selection.first()
+                                .and_then(|id| self.doc.page().shapes.iter().find(|s| &s.id == id))
+                                .map(|s| s.extras.get("chart").is_some()).unwrap_or(false);
+                            if ui.add_enabled(chart_sel, egui::Button::new("Edit Chart Data...")).clicked() {
+                                if let Some(id) = self.selection.first().cloned() { self.open_chart_editor(&id); }
+                                ui.close_menu();
+                            }
+                        });
                         if ui.button("⌖\nCAD Drawing").clicked() { self.insert_cad_dialog(); }
                     });
                     ribbon_group(ui, "Diagram Parts", |ui| {
@@ -557,17 +580,18 @@ impl DiagramApp {
         ui.heading("Properties");
         let page = self.doc.page_mut();
         let Some(shape) = page.shapes.iter_mut().find(|s| s.id == sel) else { return };
+        let mut open_chart_editor = false;
         ui.label("Name");
         ui.text_edit_singleline(&mut shape.name);
         ui.label("Text");
         ui.text_edit_multiline(&mut shape.text);
         if shape.extras.get("chart").is_some() {
-            ui.label("Chart values (comma-separated, 0-100)");
-            let mut vals = ex_str(shape, "chart_values").unwrap_or("").to_string();
-            if ui.text_edit_singleline(&mut vals).changed() {
-                let nums = parse_chart_values(&vals);
-                set_ex(shape, "chart_values", serde_json::json!(vals));
-                set_ex(shape, "svg", serde_json::json!(chart_svg(&nums)));
+            let kind = ex_str(shape, "chart_type").unwrap_or("column").to_string();
+            let (nc, ns) = chart_data_of(shape)
+                .map(|d| (d.categories.len(), d.series.len())).unwrap_or((0, 0));
+            ui.label(format!("Chart ({kind}): {nc} categories, {ns} series. The data is embedded in the shape."));
+            if ui.button("Edit Chart Data...").clicked() {
+                open_chart_editor = true;
             }
         }
         let link = ex_str(shape, "hyperlink").map(|v| v.to_string());
@@ -625,6 +649,9 @@ impl DiagramApp {
         if shape.data_link.is_object() {
             ui.separator();
             ui.label(format!("Data link: {}", shape.data_link));
+        }
+        if open_chart_editor {
+            self.open_chart_editor(&sel);
         }
     }
 }
@@ -701,6 +728,12 @@ impl DiagramApp {
                 draw_shape(&painter, &s, rect, &self.masters);
             } else {
                 draw_shape(&painter, shape, rect, &self.masters);
+                if shape.extras.get("chart").is_some() {
+                    if let Some(d) = chart_data_of(shape) {
+                        draw_chart_labels(&painter, rect, &d,
+                                          ex_str(shape, "chart_type").unwrap_or("column"));
+                    }
+                }
             }
             if self.selection.contains(&shape.id) {
                 painter.rect_stroke(rect.expand(2.0), 0.0,
@@ -811,7 +844,10 @@ impl DiagramApp {
                     let shape = self.doc.page().shapes.iter().find(|s| s.id == id).cloned();
                     let mut handled = false;
                     if let Some(shape) = shape {
-                        if let Some(path) = ex_str(&shape, "object_path").map(|v| v.to_string()) {
+                        if shape.extras.get("chart").is_some() {
+                            self.open_chart_editor(&id);
+                            handled = true;
+                        } else if let Some(path) = ex_str(&shape, "object_path").map(|v| v.to_string()) {
                             open_file_default(&path);
                             self.status = "Opened the embedded object file.".into();
                             handled = true;
@@ -1240,6 +1276,7 @@ impl DiagramApp {
                 });
             self.ai_open = open;
         }
+        self.chart_editor_window(ctx);
         if self.icons_open {
             let mut open = self.icons_open;
             let mut picked: Option<Master> = None;
@@ -2551,14 +2588,14 @@ impl DiagramApp {
         self.status = format!("{name} inserted.");
     }
 
-    fn insert_chart(&mut self) {
-        let values = vec![42.0, 68.0, 35.0, 80.0, 55.0];
-        let id = self.insert_svg_shape("Chart", chart_svg(&values), 300.0, 200.0, false, "Chart");
+    fn insert_chart(&mut self, kind: &str) {
+        let data = sample_chart_data();
+        let id = self.insert_svg_shape("Chart", chart_svg(&data, kind), 300.0, 200.0, false, "Chart");
         if let Some(s) = self.doc.page_mut().shapes.iter_mut().find(|s| s.id == id) {
-            set_ex(s, "chart", serde_json::json!(true));
-            set_ex(s, "chart_values", serde_json::json!("42,68,35,80,55"));
+            write_chart_data(s, &data, kind);
+            s.text = String::new();
         }
-        self.status = "Chart inserted. Edit its values in the Properties pane.".into();
+        self.status = "Chart inserted with sample data. Double-click it to edit the embedded data, or import a spreadsheet via Insert > Chart > From Spreadsheet.".into();
     }
 
     fn insert_picture_dialog(&mut self) {
@@ -2703,22 +2740,178 @@ fn parse_chart_values(text: &str) -> Vec<f32> {
         .map(|v| v.clamp(0.0, 100.0)).collect()
 }
 
-fn chart_svg(values: &[f32]) -> String {
-    let colors = ["#6c8ebf", "#82b366", "#d79b00", "#b85450", "#9673a6", "#6a9fb5"];
-    let mut bars = String::new();
-    if !values.is_empty() {
-        let slot = 255.0 / values.len() as f32;
-        for (i, v) in values.iter().enumerate() {
-            let h = v / 100.0 * 148.0;
-            let x = 32.0 + i as f32 * slot + slot * 0.2;
-            bars.push_str(&format!(
-                "<rect x=\"{x:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{h:.1}\" fill=\"{}\"/>",
-                168.0 - h, slot * 0.6, colors[i % colors.len()]));
+const CHART_COLORS: [&str; 6] = ["#6c8ebf", "#82b366", "#d79b00", "#b85450", "#9673a6", "#6a9fb5"];
+const PLOT_X0: f32 = 36.0;
+const PLOT_X1: f32 = 292.0;
+const PLOT_Y0: f32 = 22.0;
+const PLOT_Y1: f32 = 166.0;
+
+fn fmt_num(n: f64) -> String {
+    if n.fract() == 0.0 && n.abs() < 1e15 { format!("{}", n as i64) } else { format!("{n:.2}") }
+}
+
+fn nice_ceiling(max: f64) -> f64 {
+    if !(max > 0.0) { return 1.0; }
+    let p = 10f64.powf(max.log10().floor());
+    let m = max / p;
+    let s = if m <= 1.0 { 1.0 } else if m <= 2.0 { 2.0 } else if m <= 5.0 { 5.0 } else { 10.0 };
+    s * p
+}
+
+/// Geometry-only chart drawing in a 300x200 viewBox; the text labels
+/// (axes, categories, legend) are drawn by `draw_chart_labels` so the
+/// mini SVG engine never has to render text.
+fn chart_svg(data: &ChartData, kind: &str) -> String {
+    let mut out = String::from("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 300 200\">");
+    out.push_str("<rect x=\"0\" y=\"0\" width=\"300\" height=\"200\" fill=\"#ffffff\"/>");
+    let maxv = data.series.iter().flat_map(|(_, v)| v.iter().cloned()).fold(0.0f64, f64::max);
+    let ceil = nice_ceiling(maxv);
+    let pw = PLOT_X1 - PLOT_X0;
+    let ph = PLOT_Y1 - PLOT_Y0;
+    let val = |vals: &Vec<f64>, i: usize| vals.get(i).cloned().unwrap_or(0.0).max(0.0);
+    match kind {
+        "bar" => {
+            for f in 0..=4 {
+                let x = PLOT_X0 + pw * f as f32 / 4.0;
+                out.push_str(&format!("<line x1=\"{x:.1}\" y1=\"{PLOT_Y0}\" x2=\"{x:.1}\" y2=\"{PLOT_Y1}\" stroke=\"#e0e0e0\" stroke-width=\"1\"/>"));
+            }
+            let n = data.categories.len().max(1);
+            let slot = ph / n as f32;
+            let ns = data.series.len().max(1);
+            for ci in 0..data.categories.len() {
+                for (si, (_, vals)) in data.series.iter().enumerate() {
+                    let bh = slot * 0.7 / ns as f32;
+                    let y = PLOT_Y0 + ci as f32 * slot + slot * 0.15 + si as f32 * bh;
+                    let w = (val(vals, ci) / ceil) as f32 * pw;
+                    out.push_str(&format!("<rect x=\"{PLOT_X0}\" y=\"{y:.1}\" width=\"{w:.1}\" height=\"{bh:.1}\" fill=\"{}\"/>", CHART_COLORS[si % 6]));
+                }
+            }
+        }
+        "line" => {
+            for f in 0..=4 {
+                let y = PLOT_Y1 - ph * f as f32 / 4.0;
+                out.push_str(&format!("<line x1=\"{PLOT_X0}\" y1=\"{y:.1}\" x2=\"{PLOT_X1}\" y2=\"{y:.1}\" stroke=\"#e0e0e0\" stroke-width=\"1\"/>"));
+            }
+            let n = data.categories.len().max(1);
+            let slot = pw / n as f32;
+            for (si, (_, vals)) in data.series.iter().enumerate() {
+                let pts: Vec<String> = (0..data.categories.len()).map(|ci| {
+                    format!("{:.1},{:.1}", PLOT_X0 + slot * (ci as f32 + 0.5),
+                            PLOT_Y1 - (val(vals, ci) / ceil) as f32 * ph)
+                }).collect();
+                out.push_str(&format!("<polyline points=\"{}\" fill=\"none\" stroke=\"{}\" stroke-width=\"2\"/>", pts.join(" "), CHART_COLORS[si % 6]));
+                for p in &pts {
+                    let mut it = p.split(',');
+                    let (x, y) = (it.next().unwrap_or("0"), it.next().unwrap_or("0"));
+                    out.push_str(&format!("<circle cx=\"{x}\" cy=\"{y}\" r=\"2.6\" fill=\"{}\"/>", CHART_COLORS[si % 6]));
+                }
+            }
+        }
+        "pie" => {
+            let vals: Vec<f64> = data.series.first().map(|(_, v)| v.clone()).unwrap_or_default();
+            let total: f64 = vals.iter().sum();
+            if total > 0.0 {
+                let (cx, cy, r) = (102.0f32, 96.0f32, 66.0f32);
+                let mut ang = -std::f32::consts::FRAC_PI_2;
+                for (i, v) in vals.iter().enumerate() {
+                    let frac = (v / total) as f32;
+                    let sweep = frac * std::f32::consts::TAU;
+                    let steps = ((frac * 28.0).ceil() as usize).max(1);
+                    let mut pts = vec![format!("{cx},{cy}")];
+                    for s in 0..=steps {
+                        let a = ang + sweep * s as f32 / steps as f32;
+                        pts.push(format!("{:.1},{:.1}", cx + r * a.cos(), cy + r * a.sin()));
+                    }
+                    out.push_str(&format!("<polygon points=\"{}\" fill=\"{}\" stroke=\"#ffffff\" stroke-width=\"1.5\"/>", pts.join(" "), CHART_COLORS[i % 6]));
+                    ang += sweep;
+                }
+            }
+        }
+        _ => {
+            for f in 0..=4 {
+                let y = PLOT_Y1 - ph * f as f32 / 4.0;
+                out.push_str(&format!("<line x1=\"{PLOT_X0}\" y1=\"{y:.1}\" x2=\"{PLOT_X1}\" y2=\"{y:.1}\" stroke=\"#e0e0e0\" stroke-width=\"1\"/>"));
+            }
+            let n = data.categories.len().max(1);
+            let slot = pw / n as f32;
+            let ns = data.series.len().max(1);
+            let bw = slot * 0.7 / ns as f32;
+            for ci in 0..data.categories.len() {
+                for (si, (_, vals)) in data.series.iter().enumerate() {
+                    let h = (val(vals, ci) / ceil) as f32 * ph;
+                    let x = PLOT_X0 + ci as f32 * slot + slot * 0.15 + si as f32 * bw;
+                    out.push_str(&format!("<rect x=\"{x:.1}\" y=\"{:.1}\" width=\"{bw:.1}\" height=\"{h:.1}\" fill=\"{}\"/>", PLOT_Y1 - h, CHART_COLORS[si % 6]));
+                }
+            }
         }
     }
-    format!("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 300 200\">{bars}\
-             <line x1=\"28\" y1=\"18\" x2=\"28\" y2=\"168\" stroke=\"#666666\" stroke-width=\"1.5\"/>\
-             <line x1=\"28\" y1=\"168\" x2=\"288\" y2=\"168\" stroke=\"#666666\" stroke-width=\"1.5\"/></svg>")
+    if kind != "pie" {
+        out.push_str(&format!("<line x1=\"{PLOT_X0}\" y1=\"{PLOT_Y0}\" x2=\"{PLOT_X0}\" y2=\"{PLOT_Y1}\" stroke=\"#666666\" stroke-width=\"1.5\"/>"));
+        out.push_str(&format!("<line x1=\"{PLOT_X0}\" y1=\"{PLOT_Y1}\" x2=\"{PLOT_X1}\" y2=\"{PLOT_Y1}\" stroke=\"#666666\" stroke-width=\"1.5\"/>"));
+    }
+    out.push_str("</svg>");
+    out
+}
+
+fn truncate_label(s: &str, n: usize) -> String {
+    if s.chars().count() <= n { s.to_string() }
+    else { format!("{}...", s.chars().take(n).collect::<String>()) }
+}
+
+/// Axis tick labels, category labels and the legend for a chart shape,
+/// drawn with egui text in the same 300x200 coordinate space the SVG
+/// geometry uses.
+fn draw_chart_labels(painter: &egui::Painter, rect: egui::Rect, data: &ChartData, kind: &str) {
+    let sx = rect.width() / 300.0;
+    let sy = rect.height() / 200.0;
+    let k = sx.min(sy).max(0.4);
+    let at = |x: f32, y: f32| egui::pos2(rect.left() + x * sx, rect.top() + y * sy);
+    let font = egui::FontId::proportional(9.5 * k);
+    let dark = egui::Color32::from_rgb(50, 50, 50);
+    let ceil = nice_ceiling(data.series.iter().flat_map(|(_, v)| v.iter().cloned()).fold(0.0f64, f64::max));
+    let pw = PLOT_X1 - PLOT_X0;
+    let ph = PLOT_Y1 - PLOT_Y0;
+    if kind == "pie" {
+        let vals: Vec<f64> = data.series.first().map(|(_, v)| v.clone()).unwrap_or_default();
+        let total: f64 = vals.iter().sum::<f64>();
+        for (i, cat) in data.categories.iter().enumerate() {
+            let y = 42.0 + i as f32 * 15.0;
+            painter.rect_filled(egui::Rect::from_min_size(at(192.0, y - 4.0), egui::vec2(8.0 * k, 8.0 * k)), 1.0, color(CHART_COLORS[i % 6]));
+            let pct = if total > 0.0 { vals.get(i).cloned().unwrap_or(0.0) / total * 100.0 } else { 0.0 };
+            painter.text(at(204.0, y), egui::Align2::LEFT_CENTER,
+                         format!("{} - {:.0}%", truncate_label(cat, 10), pct), font.clone(), dark);
+        }
+        return;
+    }
+    if data.series.len() > 1 {
+        let mut x = PLOT_X0;
+        for (si, (name, _)) in data.series.iter().enumerate() {
+            painter.rect_filled(egui::Rect::from_min_size(at(x, 6.0), egui::vec2(8.0 * k, 8.0 * k)), 1.0, color(CHART_COLORS[si % 6]));
+            painter.text(at(x + 12.0, 10.0), egui::Align2::LEFT_CENTER, name, font.clone(), dark);
+            x += 22.0 + name.chars().count() as f32 * 5.4;
+        }
+    }
+    if kind == "bar" {
+        for f in 0..=4 {
+            let x = PLOT_X0 + pw * f as f32 / 4.0;
+            painter.text(at(x, PLOT_Y1 + 11.0), egui::Align2::CENTER_CENTER, fmt_num(ceil * f as f64 / 4.0), font.clone(), dark);
+        }
+        let n = data.categories.len().max(1);
+        let slot = ph / n as f32;
+        for (i, cat) in data.categories.iter().enumerate() {
+            painter.text(at(PLOT_X0 - 4.0, PLOT_Y0 + slot * (i as f32 + 0.5)), egui::Align2::RIGHT_CENTER, truncate_label(cat, 5), font.clone(), dark);
+        }
+    } else {
+        for f in 0..=4 {
+            let y = PLOT_Y1 - ph * f as f32 / 4.0;
+            painter.text(at(PLOT_X0 - 4.0, y), egui::Align2::RIGHT_CENTER, fmt_num(ceil * f as f64 / 4.0), font.clone(), dark);
+        }
+        let n = data.categories.len().max(1);
+        let slot = pw / n as f32;
+        for (i, cat) in data.categories.iter().enumerate() {
+            painter.text(at(PLOT_X0 + slot * (i as f32 + 0.5), PLOT_Y1 + 11.0), egui::Align2::CENTER_CENTER, truncate_label(cat, 8), font.clone(), dark);
+        }
+    }
 }
 
 enum Prim {
@@ -2907,10 +3100,7 @@ mod insert_tests {
     }
 
     #[test]
-    fn chart_svg_has_bars_and_axes() {
-        let svg = chart_svg(&[50.0, 100.0]);
-        assert_eq!(svg.matches("<rect").count(), 2);
-        assert!(svg.contains("<line"));
+    fn legacy_chart_values_still_parse() {
         assert!(parse_chart_values("10, 20.5, x, 300").len() == 3);
     }
 
@@ -2937,5 +3127,1694 @@ mod insert_tests {
         let bytes = b64_decode(b64).unwrap();
         let img = image::load_from_memory(&bytes).expect("png decode");
         assert_eq!((img.width(), img.height()), (1, 1));
+    }
+}
+
+// ================================================================ charts: data + spreadsheets
+#[derive(Clone, Debug)]
+pub struct ChartData {
+    pub categories: Vec<String>,
+    pub series: Vec<(String, Vec<f64>)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum CellVal {
+    Empty,
+    Num(f64),
+    Text(String),
+}
+
+struct ChartEditor {
+    id: String,
+    grid: Vec<Vec<String>>,
+    kind: String,
+    source: Option<String>,
+}
+
+fn sample_chart_data() -> ChartData {
+    ChartData {
+        categories: vec!["Q1".into(), "Q2".into(), "Q3".into(), "Q4".into()],
+        series: vec![
+            ("2024".into(), vec![42.0, 68.0, 35.0, 80.0]),
+            ("2025".into(), vec![55.0, 49.0, 62.0, 71.0]),
+        ],
+    }
+}
+
+fn write_chart_data(shape: &mut Shape, data: &ChartData, kind: &str) {
+    set_ex(shape, "chart", serde_json::json!(true));
+    set_ex(shape, "chart_type", serde_json::json!(kind));
+    let series: Vec<serde_json::Value> = data.series.iter()
+        .map(|(n, v)| serde_json::json!([n, v])).collect();
+    set_ex(shape, "chart_data", serde_json::json!({
+        "categories": data.categories, "series": series }));
+    set_ex(shape, "svg", serde_json::json!(chart_svg(data, kind)));
+}
+
+fn chart_data_of(shape: &Shape) -> Option<ChartData> {
+    if let Some(cd) = shape.extras.get("chart_data") {
+        let categories: Vec<String> = cd.get("categories")?.as_array()?
+            .iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect();
+        let mut series = Vec::new();
+        for s in cd.get("series")?.as_array()? {
+            let name = s.get(0)?.as_str()?.to_string();
+            let vals: Vec<f64> = s.get(1)?.as_array()?.iter()
+                .filter_map(|v| v.as_f64()).collect();
+            series.push((name, vals));
+        }
+        return Some(ChartData { categories, series });
+    }
+    // Legacy 2.3 charts: a single unnamed series from chart_values.
+    let vals = ex_str(shape, "chart_values")?;
+    let nums = parse_chart_values(vals);
+    if nums.is_empty() { return None; }
+    Some(ChartData {
+        categories: (1..=nums.len()).map(|i| i.to_string()).collect(),
+        series: vec![("Values".into(), nums.iter().map(|v| *v as f64).collect())],
+    })
+}
+
+/// Spreadsheet grid -> chart data. Convention (same as Excel charts):
+/// an optional header row of series names, an optional first column of
+/// category labels, numbers everywhere else.
+fn chart_data_from_cells(cells: &[Vec<CellVal>]) -> ChartData {
+    let empty = ChartData { categories: vec![], series: vec![] };
+    let mut rows: Vec<Vec<CellVal>> = cells.to_vec();
+    while rows.last().map(|r| r.iter().all(|c| *c == CellVal::Empty)).unwrap_or(false) { rows.pop(); }
+    let mut width = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+    while width > 0 && rows.iter().all(|r| r.get(width - 1).cloned().unwrap_or(CellVal::Empty) == CellVal::Empty) {
+        width -= 1;
+    }
+    if rows.is_empty() || width == 0 { return empty; }
+    let get = |r: usize, c: usize| rows[r].get(c).cloned().unwrap_or(CellVal::Empty);
+    let num_of = |c: &CellVal| match c {
+        CellVal::Num(n) => *n,
+        CellVal::Text(t) => t.trim().parse().unwrap_or(0.0),
+        CellVal::Empty => 0.0,
+    };
+    let text_of = |c: &CellVal| match c {
+        CellVal::Text(t) => t.clone(),
+        CellVal::Num(n) => fmt_num(*n),
+        CellVal::Empty => String::new(),
+    };
+    let header = rows.len() >= 2 && width >= 2
+        && (1..width).any(|c| matches!(get(0, c), CellVal::Text(_)))
+        && (1..width).any(|c| matches!(get(1, c), CellVal::Num(_)));
+    if header {
+        let categories: Vec<String> = (1..rows.len()).map(|r| {
+            let t = text_of(&get(r, 0));
+            if t.is_empty() { format!("Item {r}") } else { t }
+        }).collect();
+        let series = (1..width).map(|c| {
+            let name = {
+                let t = text_of(&get(0, c));
+                if t.is_empty() { format!("Series {c}") } else { t }
+            };
+            (name, (1..rows.len()).map(|r| num_of(&get(r, c))).collect::<Vec<f64>>())
+        }).collect();
+        return ChartData { categories, series };
+    }
+    let cat_col = width >= 2
+        && rows.iter().filter(|r| matches!(r.first(), Some(CellVal::Text(_)))).count() * 2 >= rows.len();
+    if cat_col {
+        let categories: Vec<String> = (0..rows.len()).map(|r| {
+            let t = text_of(&get(r, 0));
+            if t.is_empty() { format!("Item {}", r + 1) } else { t }
+        }).collect();
+        let series = (1..width).map(|c| {
+            (format!("Series {c}"), (0..rows.len()).map(|r| num_of(&get(r, c))).collect::<Vec<f64>>())
+        }).collect();
+        return ChartData { categories, series };
+    }
+    let categories: Vec<String> = (1..=rows.len()).map(|i| i.to_string()).collect();
+    let series = (0..width).map(|c| {
+        (format!("Series {}", c + 1), (0..rows.len()).map(|r| num_of(&get(r, c))).collect::<Vec<f64>>())
+    }).collect();
+    ChartData { categories, series }
+}
+
+fn grid_of_data(data: &ChartData) -> Vec<Vec<String>> {
+    let mut grid = Vec::new();
+    let mut head = vec![String::new()];
+    for (name, _) in &data.series { head.push(name.clone()); }
+    grid.push(head);
+    for (i, cat) in data.categories.iter().enumerate() {
+        let mut row = vec![cat.clone()];
+        for (_, vals) in &data.series {
+            row.push(vals.get(i).map(|v| fmt_num(*v)).unwrap_or_default());
+        }
+        grid.push(row);
+    }
+    grid
+}
+
+fn chart_data_from_grid(grid: &[Vec<String>]) -> ChartData {
+    let empty = ChartData { categories: vec![], series: vec![] };
+    if grid.len() < 2 || grid[0].len() < 2 { return empty; }
+    let w = grid[0].len();
+    let series = (1..w).map(|c| {
+        let name = {
+            let t = grid[0][c].trim().to_string();
+            if t.is_empty() { format!("Series {c}") } else { t }
+        };
+        (name, (1..grid.len()).map(|r| {
+            grid[r].get(c).and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0)
+        }).collect::<Vec<f64>>())
+    }).collect();
+    let categories = (1..grid.len()).map(|r| {
+        let t = grid[r].first().cloned().unwrap_or_default().trim().to_string();
+        if t.is_empty() { format!("Item {r}") } else { t }
+    }).collect();
+    ChartData { categories, series }
+}
+
+fn csv_cell(s: &str) -> CellVal {
+    let t = s.trim();
+    if t.is_empty() { CellVal::Empty }
+    else if let Ok(n) = t.parse::<f64>() { CellVal::Num(n) }
+    else { CellVal::Text(t.to_string()) }
+}
+
+fn parse_csv(text: &str, sep: char) -> Vec<Vec<CellVal>> {
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        if line.trim().is_empty() { continue; }
+        let mut fields = Vec::new();
+        let mut cur = String::new();
+        let mut chars = line.chars().peekable();
+        let mut quoted = false;
+        while let Some(ch) = chars.next() {
+            if quoted {
+                if ch == '"' {
+                    if chars.peek() == Some(&'"') { cur.push('"'); chars.next(); }
+                    else { quoted = false; }
+                } else { cur.push(ch); }
+            } else if ch == '"' && cur.is_empty() {
+                quoted = true;
+            } else if ch == sep {
+                fields.push(std::mem::take(&mut cur));
+            } else { cur.push(ch); }
+        }
+        fields.push(cur);
+        rows.push(fields.iter().map(|f| csv_cell(f)).collect());
+    }
+    rows
+}
+
+fn cellval_of(dt: &calamine::Data) -> CellVal {
+    use calamine::DataType as _;
+    if let Some(s) = dt.get_string() { return CellVal::Text(s.to_string()); }
+    if let Some(f) = dt.as_f64() { return CellVal::Num(f); }
+    if let Some(b) = dt.get_bool() { return CellVal::Text(b.to_string()); }
+    CellVal::Empty
+}
+
+macro_rules! first_sheet_cells {
+    ($wb:expr) => {{
+        let wb = &mut $wb;
+        let name = wb.sheet_names().first().cloned()
+            .ok_or_else(|| "The workbook has no sheets.".to_string())?;
+        let range = wb.worksheet_range(&name).map_err(|e| e.to_string())?;
+        let cells: Vec<Vec<CellVal>> = range.rows()
+            .map(|row| row.iter().map(cellval_of).collect()).collect();
+        (cells, name)
+    }};
+}
+
+/// Read chart data from a spreadsheet file: .xlsx/.xlsm (Excel),
+/// .ods (LibreOffice) or .csv/.tsv. Returns the data and the sheet
+/// name that was used. Public so the binary's --import-test mode and
+/// the chart editor share exactly one code path.
+pub fn read_spreadsheet(path: &std::path::Path) -> Result<(ChartData, String), String> {
+    use calamine::Reader as _;
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if ext == "csv" || ext == "tsv" {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("Cannot read file: {e}"))?;
+        let sep = if ext == "tsv" { '\t' }
+            else if text.lines().next().map(|l| l.matches(';').count() > l.matches(',').count()).unwrap_or(false) { ';' }
+            else { ',' };
+        return Ok((chart_data_from_cells(&parse_csv(&text, sep)), "CSV".into()));
+    }
+    let (cells, sheet) = if ext == "ods" {
+        let mut wb: calamine::Ods<_> = calamine::open_workbook(path)
+            .map_err(|e: calamine::OdsError| e.to_string())?;
+        first_sheet_cells!(wb)
+    } else if ext == "xlsx" || ext == "xlsm" {
+        let mut wb: calamine::Xlsx<_> = calamine::open_workbook(path)
+            .map_err(|e: calamine::XlsxError| e.to_string())?;
+        first_sheet_cells!(wb)
+    } else {
+        return Err(format!("Unsupported spreadsheet type: .{ext} (use .xlsx, .ods or .csv)"));
+    };
+    Ok((chart_data_from_cells(&cells), sheet))
+}
+
+impl DiagramApp {
+    fn insert_chart_dialog(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Spreadsheets", &["xlsx", "xlsm", "ods", "csv", "tsv"])
+            .set_title("Chart from Spreadsheet").pick_file() else { return };
+        match read_spreadsheet(&path) {
+            Ok((data, sheet)) => {
+                if data.categories.is_empty() || data.series.is_empty() {
+                    self.status = "No numeric data found in that spreadsheet.".into();
+                    return;
+                }
+                let (nc, ns) = (data.categories.len(), data.series.len());
+                let id = self.insert_svg_shape("Chart", chart_svg(&data, "column"), 300.0, 200.0, false, "Chart");
+                if let Some(s) = self.doc.page_mut().shapes.iter_mut().find(|s| s.id == id) {
+                    write_chart_data(s, &data, "column");
+                    set_ex(s, "chart_source", serde_json::json!(path.to_string_lossy().into_owned()));
+                    s.text = String::new();
+                }
+                self.status = format!("Chart data imported from sheet \"{sheet}\" ({nc} categories, {ns} series) and embedded in the chart. Double-click it to edit the data.");
+            }
+            Err(e) => { self.status = format!("Import failed: {e}"); }
+        }
+    }
+
+    fn open_chart_editor(&mut self, id: &str) {
+        let Some(shape) = self.doc.page().shapes.iter().find(|s| s.id == id) else { return };
+        let Some(data) = chart_data_of(shape) else { return };
+        self.chart_editor = Some(ChartEditor {
+            id: id.to_string(),
+            grid: grid_of_data(&data),
+            kind: ex_str(shape, "chart_type").unwrap_or("column").to_string(),
+            source: ex_str(shape, "chart_source").map(|v| v.to_string()),
+        });
+        self.selection = vec![id.to_string()];
+        self.status = "Editing chart data - the chart updates as you type.".into();
+    }
+
+    fn chart_editor_window(&mut self, ctx: &egui::Context) {
+        let Some(mut ed) = self.chart_editor.take() else { return };
+        let mut open = true;
+        let mut dirty = false;
+        let mut close_clicked = false;
+        egui::Window::new("Chart Data").open(&mut open).resizable(true)
+            .default_size([540.0, 360.0]).show(ctx, |ui| {
+            ui.label("This data is embedded in the chart shape and saved with the document.");
+            ui.horizontal(|ui| {
+                ui.label("Type:");
+                for (k, label) in [("column", "Column"), ("bar", "Bar"), ("line", "Line"), ("pie", "Pie")] {
+                    if ui.selectable_label(ed.kind == k, label).clicked() {
+                        ed.kind = k.into();
+                        dirty = true;
+                    }
+                }
+            });
+            ui.separator();
+            let cols = ed.grid.first().map(|r| r.len()).unwrap_or(0);
+            egui::ScrollArea::both().max_height(180.0).show(ui, |ui| {
+                egui::Grid::new("chart-grid").striped(true).show(ui, |ui| {
+                    for (r, row) in ed.grid.iter_mut().enumerate() {
+                        for c in 0..cols {
+                            let w = if c == 0 { 110.0 } else { 64.0 };
+                            let hint = if r == 0 && c == 0 { "Series ->" } else { "" };
+                            let edit = egui::TextEdit::singleline(&mut row[c])
+                                .desired_width(w).hint_text(hint);
+                            if ui.add(edit).changed() { dirty = true; }
+                        }
+                        ui.end_row();
+                    }
+                });
+            });
+            ui.horizontal(|ui| {
+                if ui.button("Add Row").clicked() {
+                    let w = ed.grid.first().map(|r| r.len()).unwrap_or(2);
+                    ed.grid.push(vec![String::new(); w]);
+                    dirty = true;
+                }
+                if ui.button("Add Series").clicked() {
+                    for row in ed.grid.iter_mut() { row.push(String::new()); }
+                    dirty = true;
+                }
+                if ui.button("Delete Last Row").clicked() && ed.grid.len() > 2 {
+                    ed.grid.pop();
+                    dirty = true;
+                }
+                if ui.button("Delete Last Series").clicked()
+                    && ed.grid.first().map(|r| r.len()).unwrap_or(0) > 2 {
+                    for row in ed.grid.iter_mut() { row.pop(); }
+                    dirty = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui.button("Import Spreadsheet...").clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Spreadsheets", &["xlsx", "xlsm", "ods", "csv", "tsv"])
+                        .set_title("Import Chart Data").pick_file() {
+                        match read_spreadsheet(&path) {
+                            Ok((data, _sheet)) => {
+                                ed.grid = grid_of_data(&data);
+                                ed.source = Some(path.to_string_lossy().into_owned());
+                                dirty = true;
+                            }
+                            Err(e) => { self.status = format!("Import failed: {e}"); }
+                        }
+                    }
+                }
+                if let Some(src) = ed.source.clone() {
+                    if ui.button("Re-import from File").clicked() {
+                        match read_spreadsheet(std::path::Path::new(&src)) {
+                            Ok((data, _)) => { ed.grid = grid_of_data(&data); dirty = true; }
+                            Err(e) => { self.status = format!("Re-import failed: {e}"); }
+                        }
+                    }
+                }
+                if ui.button("Close").clicked() { close_clicked = true; }
+            });
+            if let Some(src) = &ed.source {
+                ui.label(format!("Source: {src}"));
+            }
+        });
+        if close_clicked { open = false; }
+        if dirty {
+            let data = chart_data_from_grid(&ed.grid);
+            let src = ed.source.clone();
+            if let Some(s) = self.doc.page_mut().shapes.iter_mut().find(|s| s.id == ed.id) {
+                write_chart_data(s, &data, &ed.kind);
+                if let Some(src) = &src {
+                    set_ex(s, "chart_source", serde_json::json!(src));
+                }
+            }
+        }
+        if open { self.chart_editor = Some(ed); }
+    }
+}
+
+#[cfg(test)]
+mod chart_tests {
+    use super::*;
+
+    #[test]
+    fn cells_with_header_and_categories() {
+        let t = |s: &str| CellVal::Text(s.into());
+        let n = |v: f64| CellVal::Num(v);
+        let cells = vec![
+            vec![CellVal::Empty, t("2024"), t("2025")],
+            vec![t("Q1"), n(10.0), n(15.0)],
+            vec![t("Q2"), n(20.0), n(25.0)],
+        ];
+        let d = chart_data_from_cells(&cells);
+        assert_eq!(d.categories, vec!["Q1", "Q2"]);
+        assert_eq!(d.series.len(), 2);
+        assert_eq!(d.series[0], ("2024".to_string(), vec![10.0, 20.0]));
+        assert_eq!(d.series[1], ("2025".to_string(), vec![15.0, 25.0]));
+    }
+
+    #[test]
+    fn cells_all_numeric() {
+        let n = |v: f64| CellVal::Num(v);
+        let cells = vec![vec![n(1.0), n(2.0)], vec![n(3.0), n(4.0)]];
+        let d = chart_data_from_cells(&cells);
+        assert_eq!(d.categories, vec!["1", "2"]);
+        assert_eq!(d.series.len(), 2);
+        assert_eq!(d.series[0].1, vec![1.0, 3.0]);
+    }
+
+    #[test]
+    fn csv_and_grid_roundtrip() {
+        let cells = parse_csv(",North,South\nSpring,12,8\nSummer,19,14\n", ',');
+        let d = chart_data_from_cells(&cells);
+        assert_eq!(d.categories, vec!["Spring", "Summer"]);
+        assert_eq!(d.series[0], ("North".to_string(), vec![12.0, 19.0]));
+        let grid = grid_of_data(&d);
+        let d2 = chart_data_from_grid(&grid);
+        assert_eq!(d2.categories, d.categories);
+        assert_eq!(d2.series, d.series);
+    }
+
+    #[test]
+    fn chart_types_render() {
+        let d = sample_chart_data();
+        let col = chart_svg(&d, "column");
+        assert_eq!(col.matches("<rect").count(), 1 + 8);
+        assert!(chart_svg(&d, "line").contains("<polyline"));
+        assert!(chart_svg(&d, "pie").contains("<polygon"));
+        assert!(chart_svg(&d, "bar").contains("<rect"));
+        assert_eq!(nice_ceiling(83.0), 100.0);
+        assert_eq!(nice_ceiling(4.0), 5.0);
+    }
+}
+
+// ================================================================ File backstage (Visio-style) + recent documents
+#[derive(Clone, Copy, PartialEq)]
+enum BackstageTab {
+    Home,
+    New,
+    Open,
+    Info,
+    Print,
+    Share,
+    Export,
+    Account,
+    Feedback,
+    Options,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct RecentDoc {
+    name: String,
+    path: String,
+    #[serde(default)]
+    pinned: bool,
+    #[serde(default)]
+    modified: String,
+}
+
+fn recents_path() -> std::path::PathBuf {
+    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_else(|_| ".".into());
+    std::path::PathBuf::from(home).join(".vmap-studio-recents.json")
+}
+
+fn load_recents() -> Vec<RecentDoc> {
+    std::fs::read_to_string(recents_path()).ok()
+        .and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+fn save_recents(list: &[RecentDoc]) {
+    if let Ok(t) = serde_json::to_string_pretty(list) {
+        let _ = std::fs::write(recents_path(), t);
+    }
+}
+
+fn modified_label(path: &std::path::Path) -> String {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| {
+            let (y, mo, da) = civil_from_days((d.as_secs() / 86400) as i64);
+            format!("{y}-{mo:02}-{da:02}")
+        })
+        .unwrap_or_default()
+}
+
+fn urlencode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn bs_item(ui: &mut egui::Ui, label: &str, selected: bool) -> bool {
+    let fill = if selected { egui::Color32::from_rgb(43, 87, 154) }
+        else { egui::Color32::TRANSPARENT };
+    let b = egui::Button::new(egui::RichText::new(label)
+        .color(egui::Color32::from_rgb(240, 240, 240)).size(14.0))
+        .fill(fill).stroke(egui::Stroke::NONE);
+    ui.add_sized([184.0, 30.0], b).clicked()
+}
+
+fn bs_heading(ui: &mut egui::Ui, text: &str) {
+    ui.label(egui::RichText::new(text).size(22.0).strong());
+    ui.add_space(6.0);
+}
+
+impl DiagramApp {
+    pub fn open_path(&mut self, path: &std::path::Path) {
+        match std::fs::read_to_string(path) {
+            Ok(text) => match serde_json::from_str::<DiagramDocument>(&text) {
+                Ok(mut doc) => {
+                    for m in &self.masters {
+                        if !doc.masters.iter().any(|x| x.id == m.id) {
+                            doc.masters.push(m.clone());
+                        }
+                    }
+                    self.doc = doc;
+                    self.selection.clear();
+                    self.current_path = Some(path.to_string_lossy().into_owned());
+                    self.status = format!("Opened {}", path.display());
+                    self.note_recent(path);
+                }
+                Err(e) => self.status = format!("Open failed: {e}"),
+            },
+            Err(e) => self.status = format!("Open failed: {e}"),
+        }
+    }
+
+    fn note_recent(&mut self, path: &std::path::Path) {
+        let p = path.to_string_lossy().into_owned();
+        let pinned = self.recents.iter().find(|r| r.path == p)
+            .map(|r| r.pinned).unwrap_or(false);
+        self.recents.retain(|r| r.path != p);
+        self.recents.insert(0, RecentDoc {
+            name: path.file_name().map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.clone()),
+            path: p,
+            pinned,
+            modified: modified_label(path),
+        });
+        self.recents.truncate(12);
+        save_recents(&self.recents);
+    }
+
+    fn save_to_current(&mut self) {
+        let Some(p) = self.current_path.clone() else {
+            self.save_dialog();
+            return;
+        };
+        match serde_json::to_string_pretty(&self.doc) {
+            Ok(text) => match std::fs::write(&p, text) {
+                Ok(()) => {
+                    self.status = format!("Saved {p}");
+                    self.note_recent(std::path::Path::new(&p));
+                }
+                Err(e) => self.status = format!("Save failed: {e}"),
+            },
+            Err(e) => self.status = format!("Save failed: {e}"),
+        }
+    }
+
+    fn backstage_ui(&mut self, ui: &mut egui::Ui) {
+        let tab = self.backstage.unwrap_or(BackstageTab::Home);
+        let mut new_tab: Option<BackstageTab> = None;
+        let mut close = false;
+        let mut act_save = false;
+        let mut act_save_as = false;
+        let mut act_close_doc = false;
+        let full_h = ui.available_height();
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(200.0, full_h), egui::Sense::hover());
+            ui.painter().rect_filled(rect, 0.0, egui::Color32::from_rgb(37, 37, 37));
+            let mut sui = ui.new_child(egui::UiBuilder::new()
+                .max_rect(rect.shrink(8.0))
+                .layout(egui::Layout::top_down(egui::Align::LEFT)));
+            if bs_item(&mut sui, "<-  Back", false) { close = true; }
+            sui.add_space(10.0);
+            if bs_item(&mut sui, "Home", tab == BackstageTab::Home) { new_tab = Some(BackstageTab::Home); }
+            if bs_item(&mut sui, "New", tab == BackstageTab::New) { new_tab = Some(BackstageTab::New); }
+            if bs_item(&mut sui, "Open", tab == BackstageTab::Open) { new_tab = Some(BackstageTab::Open); }
+            sui.separator();
+            if bs_item(&mut sui, "Info", tab == BackstageTab::Info) { new_tab = Some(BackstageTab::Info); }
+            if bs_item(&mut sui, "Save", false) { act_save = true; }
+            if bs_item(&mut sui, "Save As", false) { act_save_as = true; }
+            if bs_item(&mut sui, "Print", tab == BackstageTab::Print) { new_tab = Some(BackstageTab::Print); }
+            if bs_item(&mut sui, "Share", tab == BackstageTab::Share) { new_tab = Some(BackstageTab::Share); }
+            if bs_item(&mut sui, "Export", tab == BackstageTab::Export) { new_tab = Some(BackstageTab::Export); }
+            if bs_item(&mut sui, "Close", false) { act_close_doc = true; }
+            sui.separator();
+            if bs_item(&mut sui, "Account", tab == BackstageTab::Account) { new_tab = Some(BackstageTab::Account); }
+            if bs_item(&mut sui, "Feedback", tab == BackstageTab::Feedback) { new_tab = Some(BackstageTab::Feedback); }
+            if bs_item(&mut sui, "Options", tab == BackstageTab::Options) { new_tab = Some(BackstageTab::Options); }
+
+            egui::ScrollArea::vertical().id_salt("backstage_content").show(ui, |ui| {
+                ui.vertical(|ui| {
+                ui.add_space(6.0);
+                match tab {
+                    BackstageTab::Home => self.bs_home(ui),
+                    BackstageTab::New => self.bs_new(ui),
+                    BackstageTab::Open => self.bs_open(ui),
+                    BackstageTab::Info => self.bs_info(ui),
+                    BackstageTab::Print => self.bs_print(ui),
+                    BackstageTab::Share => self.bs_share(ui),
+                    BackstageTab::Export => self.bs_export(ui),
+                    BackstageTab::Account => self.bs_account(ui),
+                    BackstageTab::Feedback => self.bs_feedback(ui),
+                    BackstageTab::Options => self.bs_options(ui),
+                }
+                });
+            });
+        });
+        if act_save { self.save_to_current(); close = true; }
+        if act_save_as { self.save_dialog(); close = true; }
+        if act_close_doc { self.new_document(); close = true; }
+        if close {
+            self.backstage = None;
+        } else if let Some(t) = new_tab {
+            self.backstage = Some(t);
+        }
+        if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.backstage = None;
+        }
+    }
+
+    fn recents_list(&mut self, ui: &mut egui::Ui, pinned_only: bool) {
+        let items: Vec<RecentDoc> = self.recents.iter()
+            .filter(|r| !pinned_only || r.pinned).cloned().collect();
+        if items.is_empty() {
+            ui.label(if pinned_only { "No pinned documents yet." } else { "No recent documents yet." });
+            return;
+        }
+        let mut open: Option<String> = None;
+        let mut toggle_pin: Option<String> = None;
+        for r in &items {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("").size(14.0));
+                ui.vertical(|ui| {
+                    if ui.link(egui::RichText::new(&r.name).strong().size(14.0)).clicked() {
+                        open = Some(r.path.clone());
+                    }
+                    ui.label(egui::RichText::new(&r.path).small()
+                        .color(ui.visuals().weak_text_color()));
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button(if r.pinned { "Unpin" } else { "Pin" }).clicked() {
+                        toggle_pin = Some(r.path.clone());
+                    }
+                    ui.label(&r.modified);
+                });
+            });
+            ui.separator();
+        }
+        if let Some(p) = toggle_pin {
+            if let Some(r) = self.recents.iter_mut().find(|r| r.path == p) {
+                r.pinned = !r.pinned;
+            }
+            save_recents(&self.recents);
+        }
+        if let Some(p) = open {
+            self.open_path(std::path::Path::new(&p));
+            self.backstage = None;
+        }
+    }
+
+    fn bs_open(&mut self, ui: &mut egui::Ui) {
+        bs_heading(ui, "Open");
+        if ui.button("Browse for a diagram (.vdiag.json)...").clicked() {
+            self.open_dialog();
+            if self.current_path.is_some() { self.backstage = None; }
+        }
+        ui.add_space(10.0);
+        ui.label(egui::RichText::new("Recent").strong().size(15.0));
+        ui.add_space(4.0);
+        self.recents_list(ui, false);
+    }
+
+    fn bs_info(&mut self, ui: &mut egui::Ui) {
+        bs_heading(ui, "Info");
+        let page = self.doc.page();
+        let rows: Vec<(&str, String)> = vec![
+            ("Document", self.doc.title.clone()),
+            ("File", self.current_path.clone().unwrap_or_else(|| "Not saved yet".into())),
+            ("Pages", self.doc.pages.len().to_string()),
+            ("Current page", page.name.clone()),
+            ("Shapes on this page", page.shapes.len().to_string()),
+            ("Connectors on this page", page.connectors.len().to_string()),
+            ("Format", ".vdiag.json (vMAP-Studio document, JSON)".into()),
+            ("App version", env!("CARGO_PKG_VERSION").to_string()),
+        ];
+        egui::Grid::new("info_grid").num_columns(2).spacing([18.0, 6.0]).show(ui, |ui| {
+            for (k, v) in rows {
+                ui.label(egui::RichText::new(k).strong());
+                ui.label(v);
+                ui.end_row();
+            }
+        });
+    }
+
+    fn bs_print(&mut self, ui: &mut egui::Ui) {
+        bs_heading(ui, "Print");
+        ui.label("Preview of the current page:");
+        ui.add_space(4.0);
+        let page = self.doc.page().clone();
+        let avail_w = (ui.available_width() - 24.0).clamp(200.0, 620.0);
+        let scale = avail_w / page.width;
+        let size = egui::vec2(page.width * scale, page.height * scale);
+        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 0.0, egui::Color32::WHITE);
+        let to_screen = |p: egui::Pos2| rect.min + egui::vec2(p.x * scale, p.y * scale);
+        for conn in &page.connectors {
+            draw_connector(&painter, &page, conn, to_screen);
+        }
+        for shape in &page.shapes {
+            let r = egui::Rect::from_min_size(
+                to_screen(egui::pos2(shape.x, shape.y)),
+                egui::vec2(shape.width * scale, shape.height * scale));
+            if shape.kind == "image" {
+                painter.rect_filled(r, 2.0, egui::Color32::from_rgb(220, 220, 220));
+            } else {
+                draw_shape(&painter, shape, r, &self.masters);
+                if shape.extras.get("chart").is_some() {
+                    if let Some(d) = chart_data_of(shape) {
+                        draw_chart_labels(&painter, r, &d,
+                                          ex_str(shape, "chart_type").unwrap_or("column"));
+                    }
+                }
+            }
+        }
+        painter.rect_stroke(rect, 0.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(150, 150, 150)));
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if ui.button("Open in Browser to Print").clicked() {
+                let tmp = std::env::temp_dir().join("vmap-print.svg");
+                match std::fs::write(&tmp, export_svg(&self.doc)) {
+                    Ok(()) => {
+                        open_file_default(&tmp.to_string_lossy());
+                        self.status = "Page opened in your browser - print from there (Ctrl+P).".into();
+                    }
+                    Err(e) => self.status = format!("Print failed: {e}"),
+                }
+                self.backstage = None;
+            }
+            if ui.button("Export as SVG...").clicked() {
+                self.export_svg_dialog();
+            }
+        });
+        ui.label("Tip: the SVG opens in any browser and prints at full quality.");
+    }
+
+    fn bs_share(&mut self, ui: &mut egui::Ui) {
+        bs_heading(ui, "Share");
+        match &self.current_path {
+            Some(p) => {
+                ui.label(format!("Current file: {p}"));
+                if ui.button("Copy File Path").clicked() {
+                    ui.ctx().copy_text(p.clone());
+                    self.status = "File path copied.".into();
+                }
+            }
+            None => {
+                ui.label("Save the document first to share its file path.");
+                if ui.button("Save As...").clicked() { self.save_dialog(); }
+            }
+        }
+        ui.add_space(6.0);
+        if ui.button("Copy Page as SVG Text").clicked() {
+            ui.ctx().copy_text(export_svg(&self.doc));
+            self.status = "Page SVG copied to the clipboard.".into();
+        }
+        if ui.button("Send by Email...").clicked() {
+            let subject = urlencode(&format!("Diagram: {}", self.doc.title));
+            ui.ctx().open_url(egui::OpenUrl {
+                url: format!("mailto:?subject={subject}"),
+                new_tab: false,
+            });
+        }
+        ui.label("Email opens in your mail app; attach the saved .vdiag.json file to share the editable document.");
+    }
+
+    fn bs_export(&mut self, ui: &mut egui::Ui) {
+        bs_heading(ui, "Export");
+        if ui.button("Export Current Page as SVG...").clicked() {
+            self.export_svg_dialog();
+        }
+        if ui.button("Save a Copy (.vdiag.json)...").clicked() {
+            self.save_dialog();
+        }
+        ui.add_space(6.0);
+        ui.label("SVG is a vector image that opens in browsers, Word and PowerPoint.");
+        ui.label("The .vdiag.json copy stays fully editable in vMAP-Studio.");
+    }
+
+    fn bs_account(&mut self, ui: &mut egui::Ui) {
+        bs_heading(ui, "Account");
+        let user = std::env::var("USER").or_else(|_| std::env::var("USERNAME"))
+            .unwrap_or_else(|_| "local user".into());
+        egui::Grid::new("account_grid").num_columns(2).spacing([18.0, 6.0]).show(ui, |ui| {
+            ui.label(egui::RichText::new("User").strong());
+            ui.label(user);
+            ui.end_row();
+            ui.label(egui::RichText::new("Product").strong());
+            ui.label(format!("vMAP-Studio {}", env!("CARGO_PKG_VERSION")));
+            ui.end_row();
+            ui.label(egui::RichText::new("Interface").strong());
+            ui.label("Visio Professional style ribbon (File / Home / Insert / Design / View)");
+            ui.end_row();
+            ui.label(egui::RichText::new("Source").strong());
+            ui.hyperlink_to("github.com/nbahraini/vMAP-Studio",
+                            "https://github.com/nbahraini/vMAP-Studio");
+            ui.end_row();
+        });
+    }
+
+    fn bs_feedback(&mut self, ui: &mut egui::Ui) {
+        bs_heading(ui, "Feedback");
+        ui.label("Tell me what worked, what did not, and what you want next:");
+        ui.add(egui::TextEdit::multiline(&mut self.feedback_text)
+            .desired_rows(6).desired_width(420.0)
+            .hint_text("Your feedback..."));
+        ui.add_space(6.0);
+        if ui.button("Send by Email").clicked() {
+            let url = format!("mailto:?subject={}&body={}",
+                              urlencode("vMAP-Studio feedback"),
+                              urlencode(&self.feedback_text));
+            ui.ctx().open_url(egui::OpenUrl { url, new_tab: false });
+            self.status = "Feedback opened in your mail app.".into();
+        }
+    }
+
+    fn bs_options(&mut self, ui: &mut egui::Ui) {
+        bs_heading(ui, "Options");
+        ui.checkbox(&mut self.show_grid, "Show grid on the canvas");
+        ui.checkbox(&mut self.show_rulers, "Show rulers");
+        ui.checkbox(&mut self.show_props, "Show the Properties pane");
+        ui.add_space(8.0);
+        ui.label("These take effect immediately and stay set while the app runs.");
+    }
+}
+
+// ================================================================ templates (EdrawMax-style gallery)
+#[derive(Clone, Copy, PartialEq)]
+enum Thumb {
+    Blank, Generic, Tour, Flow, Data, Org, Network, Uml, Bpmn, Erd, Floor,
+    Rack, Timeline, Steps, Pyramid, Cycle, Funnel, Venn, Compare, Grid4,
+    Gantt, Kanban, Mind, Fish,
+}
+
+struct Template {
+    id: &'static str,
+    name: &'static str,
+    cat: &'static str,
+    thumb: Thumb,
+}
+
+const TEMPLATES: &[Template] = &[
+    Template { id: "basic", name: "Basic Diagram", cat: "Visio", thumb: Thumb::Generic },
+    Template { id: "blank", name: "Blank Drawing", cat: "Visio", thumb: Thumb::Blank },
+    Template { id: "welcome", name: "Welcome to vMAP-Studio", cat: "Visio", thumb: Thumb::Tour },
+    Template { id: "flowchart", name: "Basic Flowchart", cat: "Visio", thumb: Thumb::Flow },
+    Template { id: "dataviz", name: "Basic Flowchart - Data Visualizer", cat: "Visio", thumb: Thumb::Data },
+    Template { id: "org", name: "Organization Chart", cat: "Visio", thumb: Thumb::Org },
+    Template { id: "network", name: "Network Diagram", cat: "Visio", thumb: Thumb::Network },
+    Template { id: "uml", name: "UML Class Diagram", cat: "Visio", thumb: Thumb::Uml },
+    Template { id: "bpmn", name: "BPMN Process", cat: "Visio", thumb: Thumb::Bpmn },
+    Template { id: "erd", name: "ER Diagram", cat: "Visio", thumb: Thumb::Erd },
+    Template { id: "floorplan", name: "Floor Plan", cat: "Visio", thumb: Thumb::Floor },
+    Template { id: "rack", name: "Rack Diagram", cat: "Visio", thumb: Thumb::Rack },
+    Template { id: "timeline", name: "Timeline", cat: "Infographic", thumb: Thumb::Timeline },
+    Template { id: "steps", name: "Process Steps", cat: "Infographic", thumb: Thumb::Steps },
+    Template { id: "pyramid", name: "Pyramid", cat: "Infographic", thumb: Thumb::Pyramid },
+    Template { id: "cycle", name: "Cycle Diagram", cat: "Infographic", thumb: Thumb::Cycle },
+    Template { id: "funnel", name: "Sales Funnel", cat: "Infographic", thumb: Thumb::Funnel },
+    Template { id: "venn", name: "Venn Diagram", cat: "Infographic", thumb: Thumb::Venn },
+    Template { id: "compare", name: "Pros and Cons", cat: "Infographic", thumb: Thumb::Compare },
+    Template { id: "swot", name: "SWOT Analysis", cat: "Business", thumb: Thumb::Grid4 },
+    Template { id: "gantt", name: "Project Gantt", cat: "Business", thumb: Thumb::Gantt },
+    Template { id: "kanban", name: "Kanban Board", cat: "Business", thumb: Thumb::Kanban },
+    Template { id: "mind", name: "Mind Map", cat: "Business", thumb: Thumb::Mind },
+    Template { id: "fish6", name: "Fishbone Diagram (6M)", cat: "Fishbone", thumb: Thumb::Fish },
+    Template { id: "fish4", name: "Fishbone Diagram (Simple)", cat: "Fishbone", thumb: Thumb::Fish },
+    Template { id: "fish4s", name: "Fishbone Diagram (4S)", cat: "Fishbone", thumb: Thumb::Fish },
+    Template { id: "fishlab", name: "Fishbone Diagram (Lab)", cat: "Fishbone", thumb: Thumb::Fish },
+];
+
+fn draw_thumb(painter: &egui::Painter, rect: egui::Rect, thumb: Thumb) {
+    let accent = egui::Color32::from_rgb(43, 87, 154);
+    let teal = egui::Color32::from_rgb(58, 167, 156);
+    let orange = egui::Color32::from_rgb(232, 135, 58);
+    let red = egui::Color32::from_rgb(184, 84, 80);
+    let gray = egui::Color32::from_rgb(150, 150, 150);
+    let ink = egui::Color32::from_rgb(80, 80, 80);
+    let light = egui::Color32::from_rgb(218, 232, 252);
+    let u = |fx: f32, fy: f32| egui::pos2(rect.left() + rect.width() * fx, rect.top() + rect.height() * fy);
+    let bx = |fx: f32, fy: f32, fw: f32, fh: f32, fill: egui::Color32| {
+        painter.rect_filled(egui::Rect::from_min_size(u(fx, fy),
+            egui::vec2(rect.width() * fw, rect.height() * fh)), 2.0, fill);
+    };
+    let ln = |a: (f32, f32), b: (f32, f32), c: egui::Color32| {
+        painter.line_segment([u(a.0, a.1), u(b.0, b.1)], egui::Stroke::new(1.5, c));
+    };
+    let dot = |fx: f32, fy: f32, r: f32, fill: egui::Color32| {
+        painter.circle_filled(u(fx, fy), r, fill);
+    };
+    match thumb {
+        Thumb::Blank => {
+            painter.rect_stroke(rect.shrink(6.0), 2.0, egui::Stroke::new(1.5, gray));
+        }
+        Thumb::Generic => {
+            painter.add(egui::Shape::convex_polygon(
+                vec![u(0.30, 0.18), u(0.16, 0.62), u(0.44, 0.62)], egui::Color32::TRANSPARENT,
+                egui::Stroke::new(2.0, accent)));
+            dot(0.68, 0.45, rect.width() * 0.13, accent);
+            bx(0.24, 0.62, 0.16, 0.22, accent);
+        }
+        Thumb::Tour => {
+            dot(0.24, 0.42, rect.width() * 0.11, orange);
+            for i in 0..3 { bx(0.44, 0.24 + i as f32 * 0.18, 0.42, 0.08, gray); }
+        }
+        Thumb::Flow | Thumb::Data => {
+            for i in 0..3 {
+                bx(0.16, 0.12 + i as f32 * 0.30, 0.30, 0.20, if i == 1 { teal } else { light });
+                if i < 2 { ln((0.31, 0.32 + i as f32 * 0.30), (0.31, 0.42 + i as f32 * 0.30), ink); }
+            }
+            if thumb == Thumb::Data {
+                for r in 0..3 { for c in 0..3 {
+                    bx(0.56 + c as f32 * 0.14, 0.14 + r as f32 * 0.24, 0.12, 0.18,
+                       if r == 0 { accent } else { light });
+                } }
+            }
+        }
+        Thumb::Org => {
+            bx(0.38, 0.10, 0.24, 0.18, light);
+            ln((0.50, 0.28), (0.50, 0.44), ink);
+            ln((0.20, 0.44), (0.80, 0.44), ink);
+            for i in 0..3 {
+                let x = 0.08 + i as f32 * 0.30;
+                ln((x + 0.12, 0.44), (x + 0.12, 0.56), ink);
+                bx(x, 0.56, 0.24, 0.18, light);
+            }
+        }
+        Thumb::Network => {
+            dot(0.50, 0.48, rect.width() * 0.07, accent);
+            for (x, y) in [(0.18, 0.18), (0.82, 0.18), (0.18, 0.80), (0.82, 0.80)] {
+                ln((0.50, 0.48), (x, y), gray);
+                dot(x, y, rect.width() * 0.05, teal);
+            }
+        }
+        Thumb::Uml => {
+            for i in 0..3 {
+                let x = 0.06 + i as f32 * 0.32;
+                bx(x, 0.22, 0.26, 0.52, light);
+                ln((x, 0.42), (x + 0.26, 0.42), ink);
+            }
+        }
+        Thumb::Bpmn => {
+            dot(0.12, 0.48, rect.width() * 0.06, teal);
+            bx(0.26, 0.34, 0.20, 0.28, light);
+            painter.add(egui::Shape::convex_polygon(
+                vec![u(0.60, 0.30), u(0.70, 0.48), u(0.60, 0.66), u(0.50, 0.48)],
+                light, egui::Stroke::new(1.5, ink)));
+            dot(0.86, 0.48, rect.width() * 0.06, red);
+            ln((0.18, 0.48), (0.26, 0.48), ink);
+            ln((0.46, 0.48), (0.50, 0.48), ink);
+            ln((0.70, 0.48), (0.80, 0.48), ink);
+        }
+        Thumb::Erd => {
+            bx(0.06, 0.36, 0.24, 0.26, light);
+            painter.add(egui::Shape::convex_polygon(
+                vec![u(0.50, 0.32), u(0.62, 0.49), u(0.50, 0.66), u(0.38, 0.49)],
+                egui::Color32::from_rgb(255, 242, 204), egui::Stroke::new(1.5, ink)));
+            bx(0.70, 0.36, 0.24, 0.26, light);
+            ln((0.30, 0.49), (0.38, 0.49), ink);
+            ln((0.62, 0.49), (0.70, 0.49), ink);
+        }
+        Thumb::Floor => {
+            painter.rect_stroke(egui::Rect::from_min_max(u(0.10, 0.14), u(0.90, 0.86)), 0.0,
+                                egui::Stroke::new(2.5, ink));
+            ln((0.62, 0.14), (0.62, 0.58), ink);
+            ln((0.10, 0.58), (0.40, 0.58), ink);
+        }
+        Thumb::Rack => {
+            bx(0.36, 0.08, 0.28, 0.84, egui::Color32::from_rgb(230, 230, 230));
+            for i in 0..5 { ln((0.36, 0.22 + i as f32 * 0.15), (0.64, 0.22 + i as f32 * 0.15), ink); }
+        }
+        Thumb::Timeline => {
+            ln((0.06, 0.52), (0.94, 0.52), ink);
+            for i in 0..4 {
+                let x = 0.16 + i as f32 * 0.23;
+                dot(x, 0.52, rect.width() * 0.045, [accent, teal, orange, red][i]);
+                ln((x, 0.52), (x, if i % 2 == 0 { 0.30 } else { 0.74 }), gray);
+            }
+        }
+        Thumb::Steps => {
+            for i in 0..4 {
+                bx(0.05 + i as f32 * 0.24, 0.62 - i as f32 * 0.15, 0.20, 0.24,
+                   [accent, teal, orange, red][i]);
+            }
+        }
+        Thumb::Pyramid => {
+            painter.add(egui::Shape::convex_polygon(
+                vec![u(0.50, 0.10), u(0.16, 0.88), u(0.84, 0.88)],
+                egui::Color32::TRANSPARENT, egui::Stroke::new(2.0, accent)));
+            ln((0.38, 0.36), (0.62, 0.36), accent);
+            ln((0.27, 0.62), (0.73, 0.62), accent);
+        }
+        Thumb::Cycle => {
+            for (x, y, c) in [(0.50, 0.18, accent), (0.82, 0.50, teal), (0.50, 0.82, orange), (0.18, 0.50, red)] {
+                dot(x, y, rect.width() * 0.075, c);
+            }
+            ln((0.58, 0.24), (0.76, 0.42), gray);
+            ln((0.76, 0.58), (0.58, 0.76), gray);
+            ln((0.42, 0.76), (0.24, 0.58), gray);
+            ln((0.24, 0.42), (0.42, 0.24), gray);
+        }
+        Thumb::Funnel => {
+            let cols = [accent, teal, orange];
+            for i in 0..3 {
+                let w0 = 0.40 - i as f32 * 0.09;
+                let w1 = 0.40 - (i + 1) as f32 * 0.09;
+                let y0 = 0.14 + i as f32 * 0.26;
+                painter.add(egui::Shape::convex_polygon(vec![
+                    u(0.50 - w0, y0), u(0.50 + w0, y0), u(0.50 + w1, y0 + 0.22), u(0.50 - w1, y0 + 0.22)],
+                    cols[i], egui::Stroke::NONE));
+            }
+        }
+        Thumb::Venn => {
+            let a = egui::Color32::from_rgba_unmultiplied(43, 87, 154, 110);
+            let b = egui::Color32::from_rgba_unmultiplied(58, 167, 156, 110);
+            let c = egui::Color32::from_rgba_unmultiplied(232, 135, 58, 110);
+            dot(0.38, 0.38, rect.width() * 0.20, a);
+            dot(0.62, 0.38, rect.width() * 0.20, b);
+            dot(0.50, 0.62, rect.width() * 0.20, c);
+        }
+        Thumb::Compare => {
+            bx(0.08, 0.14, 0.38, 0.72, egui::Color32::from_rgb(223, 245, 225));
+            bx(0.54, 0.14, 0.38, 0.72, egui::Color32::from_rgb(253, 227, 227));
+            bx(0.08, 0.14, 0.38, 0.16, teal);
+            bx(0.54, 0.14, 0.38, 0.16, red);
+        }
+        Thumb::Grid4 => {
+            bx(0.08, 0.10, 0.40, 0.36, egui::Color32::from_rgb(223, 245, 225));
+            bx(0.52, 0.10, 0.40, 0.36, egui::Color32::from_rgb(219, 234, 254));
+            bx(0.08, 0.52, 0.40, 0.36, egui::Color32::from_rgb(254, 243, 199));
+            bx(0.52, 0.52, 0.40, 0.36, egui::Color32::from_rgb(254, 226, 226));
+        }
+        Thumb::Gantt => {
+            for i in 0..3 {
+                bx(0.06, 0.16 + i as f32 * 0.26, 0.16, 0.14, gray);
+                bx(0.26 + i as f32 * 0.10, 0.16 + i as f32 * 0.26, 0.34, 0.14,
+                   [accent, teal, orange][i]);
+            }
+        }
+        Thumb::Kanban => {
+            for i in 0..3 {
+                let x = 0.06 + i as f32 * 0.32;
+                bx(x, 0.10, 0.28, 0.80, egui::Color32::from_rgb(238, 238, 238));
+                bx(x + 0.03, 0.24, 0.22, 0.16, egui::Color32::WHITE);
+                bx(x + 0.03, 0.46, 0.22, 0.16, egui::Color32::WHITE);
+            }
+        }
+        Thumb::Mind => {
+            dot(0.50, 0.50, rect.width() * 0.08, accent);
+            for (x, y) in [(0.16, 0.18), (0.84, 0.18), (0.16, 0.82), (0.84, 0.82)] {
+                ln((0.50, 0.50), (x, y), gray);
+                dot(x, y, rect.width() * 0.055, teal);
+            }
+        }
+        Thumb::Fish => {
+            ln((0.06, 0.52), (0.80, 0.52), ink);
+            painter.add(egui::Shape::convex_polygon(
+                vec![u(0.80, 0.38), u(0.94, 0.52), u(0.80, 0.66)],
+                ink, egui::Stroke::NONE));
+            for i in 0..3 {
+                let x = 0.22 + i as f32 * 0.20;
+                ln((x, 0.52), (x - 0.07, 0.16), ink);
+                ln((x, 0.52), (x - 0.07, 0.88), ink);
+            }
+        }
+    }
+}
+
+impl DiagramApp {
+    fn template_tile(&mut self, ui: &mut egui::Ui, tpl: &Template) -> bool {
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(158.0, 124.0), egui::Sense::click());
+        let painter = ui.painter();
+        let bg = if resp.hovered() { egui::Color32::from_rgb(227, 238, 252) }
+            else { ui.visuals().extreme_bg_color };
+        painter.rect_filled(rect, 4.0, bg);
+        painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.0,
+            if resp.hovered() { egui::Color32::from_rgb(43, 87, 154) }
+            else { ui.visuals().widgets.noninteractive.bg_stroke.color }));
+        let thumb_rect = egui::Rect::from_min_size(rect.min + egui::vec2(10.0, 8.0),
+                                                   egui::vec2(rect.width() - 20.0, 78.0));
+        draw_thumb(painter, thumb_rect, tpl.thumb);
+        painter.text(rect.center() + egui::vec2(0.0, 46.0), egui::Align2::CENTER_CENTER,
+                     truncate_label(tpl.name, 24), egui::FontId::proportional(10.5),
+                     ui.visuals().text_color());
+        resp.clicked()
+    }
+
+    fn bs_home(&mut self, ui: &mut egui::Ui) {
+        let hour = (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() / 3600 % 24).unwrap_or(12)) as u32;
+        let greeting = if hour < 12 { "Good morning" } else if hour < 18 { "Good afternoon" } else { "Good evening" };
+        bs_heading(ui, greeting);
+        ui.label(egui::RichText::new("New").strong().size(15.0));
+        ui.add_space(4.0);
+        let mut chosen: Option<&'static str> = None;
+        ui.horizontal(|ui| {
+            for id in ["basic", "blank", "welcome", "flowchart", "dataviz"] {
+                if let Some(tpl) = TEMPLATES.iter().find(|t| t.id == id) {
+                    if self.template_tile(ui, tpl) { chosen = Some(tpl.id); }
+                }
+            }
+        });
+        if let Some(id) = chosen { self.apply_template(id); return; }
+        ui.add_space(2.0);
+        if ui.link("More templates ->").clicked() {
+            self.backstage = Some(BackstageTab::New);
+        }
+        ui.add_space(14.0);
+        ui.horizontal(|ui| {
+            if ui.selectable_label(!self.pinned_view, "Recent").clicked() { self.pinned_view = false; }
+            if ui.selectable_label(self.pinned_view, "Pinned").clicked() { self.pinned_view = true; }
+        });
+        ui.add_space(4.0);
+        let pinned = self.pinned_view;
+        self.recents_list(ui, pinned);
+    }
+
+    fn bs_new(&mut self, ui: &mut egui::Ui) {
+        bs_heading(ui, "New");
+        ui.horizontal(|ui| {
+            ui.label("Search templates:");
+            ui.add(egui::TextEdit::singleline(&mut self.template_search)
+                .desired_width(280.0).hint_text("e.g. fishbone diagram"));
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            for cat in ["All", "Visio", "Infographic", "Business", "Fishbone"] {
+                if ui.selectable_label(self.template_cat == cat, cat).clicked() {
+                    self.template_cat = cat.to_string();
+                }
+            }
+        });
+        ui.add_space(8.0);
+        let q = self.template_search.to_lowercase();
+        let cat = self.template_cat.clone();
+        let matches: Vec<&Template> = TEMPLATES.iter()
+            .filter(|t| (cat == "All" || t.cat == cat)
+                        && (q.is_empty() || t.name.to_lowercase().contains(&q)))
+            .collect();
+        if matches.is_empty() {
+            ui.label("No templates match your search.");
+            return;
+        }
+        let mut chosen: Option<&'static str> = None;
+        ui.horizontal_wrapped(|ui| {
+            for tpl in matches {
+                if self.template_tile(ui, tpl) { chosen = Some(tpl.id); }
+            }
+        });
+        if let Some(id) = chosen { self.apply_template(id); }
+    }
+
+    // ------------------------------------------------------------ template builders
+    fn t_shape(&mut self, kind: &str, x: f32, y: f32, w: f32, h: f32,
+               text: &str, fill: &str, stroke: &str) -> String {
+        let mut s = Shape::new(next_id("shape"), kind, x, y, w, h);
+        s.name = if text.is_empty() { kind.into() } else { text.into() };
+        s.text = text.into();
+        s.fill = fill.into();
+        s.stroke = stroke.into();
+        let id = s.id.clone();
+        self.doc.page_mut().shapes.push(s);
+        id
+    }
+
+    fn t_text(&mut self, x: f32, y: f32, w: f32, h: f32, text: &str, size: f32) -> String {
+        let mut s = Shape::new(next_id("shape"), "text", x, y, w, h);
+        s.name = "Text".into();
+        s.text = text.into();
+        s.fill = "none".into();
+        s.stroke = "none".into();
+        s.font_size = size;
+        let id = s.id.clone();
+        self.doc.page_mut().shapes.push(s);
+        id
+    }
+
+    fn t_svg(&mut self, name: &str, svg: String, x: f32, y: f32, w: f32, h: f32) -> String {
+        let mut s = Shape::new(next_id("shape"), "svg", x, y, w, h);
+        s.name = name.into();
+        s.fill = "none".into();
+        s.stroke = "none".into();
+        s.extras = serde_json::json!({ "svg": svg });
+        let id = s.id.clone();
+        self.doc.page_mut().shapes.push(s);
+        id
+    }
+
+    fn t_master(&mut self, cat: &str, name: &str, cx: f32, cy: f32, text: Option<&str>) -> Option<String> {
+        self.t_master_rot(cat, name, cx, cy, 0.0, text)
+    }
+
+    fn t_master_rot(&mut self, cat: &str, name: &str, cx: f32, cy: f32,
+                    rotation: f32, text: Option<&str>) -> Option<String> {
+        let m = self.masters.iter()
+            .find(|m| m.category == cat && m.name == name)?.clone();
+        let mut s = Shape::new(next_id("shape"), &m.kind,
+                               cx - m.width / 2.0, cy - m.height / 2.0, m.width, m.height);
+        s.name = m.name.clone();
+        s.text = text.unwrap_or(&m.name).into();
+        s.fill = m.fill.clone();
+        s.stroke = m.stroke.clone();
+        s.master_id = m.id.clone();
+        s.rotation = rotation;
+        if !m.svg.is_empty() {
+            s.kind = "svg".into();
+            s.extras = serde_json::json!({ "svg": m.svg });
+        }
+        let id = s.id.clone();
+        self.doc.page_mut().shapes.push(s);
+        Some(id)
+    }
+
+    fn t_connect(&mut self, a: &str, b: &str, label: &str, style: &str) {
+        let mut c = Connector::new(next_id("conn"), a, b);
+        c.label = label.into();
+        c.style = style.into();
+        self.doc.page_mut().connectors.push(c);
+    }
+
+    fn t_title(&mut self, text: &str) {
+        self.t_text(60.0, 22.0, 1000.0, 42.0, text, 20.0);
+    }
+
+    fn apply_template(&mut self, id: &str) {
+        let name = TEMPLATES.iter().find(|t| t.id == id)
+            .map(|t| t.name).unwrap_or("Template");
+        self.new_document();
+        match id {
+            "blank" => {}
+            "basic" => self.tpl_basic(),
+            "welcome" => self.tpl_welcome(),
+            "flowchart" => self.tpl_flowchart(),
+            "dataviz" => self.tpl_dataviz(),
+            "org" => self.tpl_org(),
+            "network" => self.tpl_network(),
+            "uml" => self.tpl_uml(),
+            "bpmn" => self.tpl_bpmn(),
+            "erd" => self.tpl_erd(),
+            "floorplan" => self.tpl_floorplan(),
+            "rack" => self.tpl_rack(),
+            "timeline" => self.tpl_timeline(),
+            "steps" => self.tpl_steps(),
+            "pyramid" => self.tpl_pyramid(),
+            "cycle" => self.tpl_cycle(),
+            "funnel" => self.tpl_funnel(),
+            "venn" => self.tpl_venn(),
+            "compare" => self.tpl_compare(),
+            "swot" => self.tpl_swot(),
+            "gantt" => self.tpl_gantt(),
+            "kanban" => self.tpl_kanban(),
+            "mind" => self.tpl_mind(),
+            "fish6" => self.tpl_fishbone("Fishbone Diagram (6M)",
+                &["Manpower", "Machine", "Method"],
+                &["Material", "Measurement", "Environment"]),
+            "fish4" => self.tpl_fishbone("Fishbone Diagram",
+                &["People", "Process"], &["Tools", "Environment"]),
+            "fish4s" => self.tpl_fishbone("Fishbone Diagram (4S Model)",
+                &["Surroundings", "Suppliers"], &["Systems", "Skills"]),
+            "fishlab" => self.tpl_fishbone("Fishbone Diagram (Lab)",
+                &["Patient", "Procedure"], &["Equipment", "Personnel"]),
+            _ => {}
+        }
+        self.doc.title = name.into();
+        self.backstage = None;
+        self.status = format!("Template \"{name}\" created - every shape is editable.");
+    }
+
+    fn tpl_basic(&mut self) {
+        self.t_title("Basic Diagram");
+        let a = self.t_shape("ellipse", 80.0, 220.0, 170.0, 100.0, "Idea", "#dae8fc", "#6c8ebf");
+        let b = self.t_shape("rect", 330.0, 220.0, 180.0, 100.0, "Plan", "#dae8fc", "#6c8ebf");
+        let c = self.t_shape("diamond", 590.0, 210.0, 160.0, 120.0, "Feasible?", "#fff2cc", "#d6b656");
+        let d = self.t_shape("triangle", 830.0, 220.0, 150.0, 100.0, "Launch", "#d5e8d4", "#82b366");
+        self.t_connect(&a, &b, "", "straight");
+        self.t_connect(&b, &c, "", "straight");
+        self.t_connect(&c, &d, "Yes", "straight");
+        self.t_shape("rounded_rect", 330.0, 430.0, 360.0, 70.0,
+                     "Double-click any shape to edit its text.", "#f5f5f5", "#999999");
+    }
+
+    fn tpl_welcome(&mut self) {
+        self.t_text(60.0, 50.0, 1000.0, 54.0, "Welcome to vMAP-Studio", 26.0);
+        self.t_text(60.0, 112.0, 1000.0, 30.0,
+                    "Draw diagrams the Visio way - shapes, connectors, charts and templates.", 13.0);
+        self.t_master("Flowchart", "Process", 250.0, 300.0, None);
+        self.t_master("Flowchart", "Database", 480.0, 300.0, None);
+        self.t_master("Network", "Server", 700.0, 300.0, None);
+        self.t_master("Network", "Cloud", 920.0, 300.0, None);
+        self.t_text(160.0, 430.0, 820.0, 140.0,
+            "Start from File > New to open the template gallery.\n\
+             Drag shapes from the Shapes pane, or click a shape, then click the canvas.\n\
+             Use Insert > Chart > From Spreadsheet to build a chart from Excel or LibreOffice data.\n\
+             Double-click any chart to edit the data embedded in it.", 13.0);
+    }
+
+    fn tpl_flowchart(&mut self) {
+        self.t_title("Basic Flowchart");
+        let s = self.t_master("Flowchart", "Terminator", 480.0, 130.0, Some("Start")).unwrap();
+        let p1 = self.t_master("Flowchart", "Process", 480.0, 250.0, Some("Gather requirements")).unwrap();
+        let d = self.t_master("Flowchart", "Decision", 480.0, 390.0, Some("Approved?")).unwrap();
+        let p2 = self.t_master("Flowchart", "Process", 480.0, 530.0, Some("Build the solution")).unwrap();
+        let e = self.t_master("Flowchart", "Terminator", 480.0, 650.0, Some("End")).unwrap();
+        let fix = self.t_master("Flowchart", "Process", 800.0, 390.0, Some("Revise")).unwrap();
+        self.t_connect(&s, &p1, "", "straight");
+        self.t_connect(&p1, &d, "", "straight");
+        self.t_connect(&d, &p2, "Yes", "straight");
+        self.t_connect(&p2, &e, "", "straight");
+        self.t_connect(&d, &fix, "No", "straight");
+        self.t_connect(&fix, &p1, "", "curved");
+    }
+
+    fn tpl_dataviz(&mut self) {
+        self.t_title("Basic Flowchart - Data Visualizer");
+        let s = self.t_master("Flowchart", "Terminator", 190.0, 170.0, Some("Start")).unwrap();
+        let p1 = self.t_master("Flowchart", "Process", 190.0, 300.0, Some("Import rows")).unwrap();
+        let d = self.t_master("Flowchart", "Decision", 190.0, 440.0, Some("Valid?")).unwrap();
+        let p2 = self.t_master("Flowchart", "Process", 190.0, 580.0, Some("Draw shapes")).unwrap();
+        self.t_connect(&s, &p1, "", "straight");
+        self.t_connect(&p1, &d, "", "straight");
+        self.t_connect(&d, &p2, "Yes", "straight");
+        self.t_shape("rect", 400.0, 130.0, 640.0, 300.0, "", "#f7f7f7", "#cccccc");
+        self.t_text(420.0, 142.0, 600.0, 30.0, "Source data (Excel / LibreOffice)", 14.0);
+        let cols = ["Step", "Shape", "Label", "Owner"];
+        for (i, c) in cols.iter().enumerate() {
+            self.t_shape("rect", 420.0 + i as f32 * 152.0, 182.0, 142.0, 34.0, c, "#dae8fc", "#6c8ebf");
+        }
+        let rows = [["1", "Process", "Import", "IT"], ["2", "Decision", "Valid?", "QA"], ["3", "Process", "Draw", "IT"]];
+        for (r, row) in rows.iter().enumerate() {
+            for (i, v) in row.iter().enumerate() {
+                self.t_shape("rect", 420.0 + i as f32 * 152.0, 222.0 + r as f32 * 40.0,
+                             142.0, 34.0, v, "#ffffff", "#cccccc");
+            }
+        }
+        self.t_text(420.0, 460.0, 620.0, 60.0,
+            "In Visio, this kind of flowchart is generated from a spreadsheet table.\n\
+             Here the table is drawn for reference - edit the shapes directly, or use\n\
+             Insert > Chart > From Spreadsheet for data-driven charts.", 12.0);
+    }
+
+    fn tpl_org(&mut self) {
+        self.t_title("Organization Chart");
+        let ceo = self.t_shape("rounded_rect", 476.0, 90.0, 170.0, 60.0, "CEO", "#dae8fc", "#6c8ebf");
+        let mut mgrs = Vec::new();
+        for (i, n) in ["Operations Manager", "Sales Manager", "IT Manager"].iter().enumerate() {
+            let x = 116.0 + i as f32 * 330.0;
+            let m = self.t_shape("rounded_rect", x, 240.0, 170.0, 60.0, n, "#d5e8d4", "#82b366");
+            self.t_connect(&ceo, &m, "", "right_angle");
+            mgrs.push(m);
+        }
+        for (i, m) in mgrs.iter().enumerate() {
+            for j in 0..2 {
+                let x = 66.0 + i as f32 * 330.0 + j as f32 * 190.0;
+                let r = self.t_shape("rounded_rect", x, 390.0, 150.0, 54.0, "Team Member", "#ffffff", "#999999");
+                self.t_connect(m, &r, "", "right_angle");
+            }
+        }
+    }
+
+    fn tpl_network(&mut self) {
+        self.t_title("Network Diagram");
+        let cloud = self.t_master("Network", "Cloud", 561.0, 110.0, Some("Internet")).unwrap();
+        let fw = self.t_master("Network", "Firewall", 561.0, 235.0, None).unwrap();
+        let rt = self.t_master("Network", "Router", 561.0, 360.0, None).unwrap();
+        let sw = self.t_master("Network", "Switch", 561.0, 485.0, Some("Core Switch")).unwrap();
+        self.t_connect(&cloud, &fw, "", "straight");
+        self.t_connect(&fw, &rt, "", "straight");
+        self.t_connect(&rt, &sw, "", "straight");
+        for (i, (name, label)) in [("Server", "Web Server"), ("Server", "App Server"),
+                                   ("Database", "DB Server"), ("Workstation", "Workstation")]
+            .iter().enumerate() {
+            let x = 190.0 + i as f32 * 245.0;
+            let n = self.t_master("Network", name, x, 650.0, Some(label)).unwrap();
+            self.t_connect(&sw, &n, "", "straight");
+        }
+    }
+
+    fn tpl_uml(&mut self) {
+        self.t_title("UML Class Diagram");
+        let a = self.t_master("UML", "Class", 250.0, 240.0, Some("Customer")).unwrap();
+        let b = self.t_master("UML", "Class", 560.0, 240.0, Some("Order")).unwrap();
+        let c = self.t_master("UML", "Class", 870.0, 240.0, Some("Product")).unwrap();
+        self.t_connect(&a, &b, "places", "straight");
+        self.t_connect(&b, &c, "contains", "straight");
+        self.t_master("UML", "Note", 870.0, 470.0,
+                      Some("Rename classes and add\nfields in the Properties pane."));
+        let act = self.t_master("UML", "Actor", 180.0, 480.0, Some("User")).unwrap();
+        let uc = self.t_master("UML", "Use Case", 430.0, 480.0, Some("Place order")).unwrap();
+        self.t_connect(&act, &uc, "", "straight");
+    }
+
+    fn tpl_bpmn(&mut self) {
+        self.t_title("BPMN Process");
+        let s = self.t_master("BPMN", "Start Event", 150.0, 300.0, Some("")).unwrap();
+        let t1 = self.t_master("BPMN", "Task", 320.0, 300.0, Some("Receive Order")).unwrap();
+        let t2 = self.t_master("BPMN", "Task", 510.0, 300.0, Some("Check Stock")).unwrap();
+        let g = self.t_master("BPMN", "Gateway", 680.0, 300.0, Some("")).unwrap();
+        let t3 = self.t_master("BPMN", "Task", 850.0, 300.0, Some("Ship Order")).unwrap();
+        let e = self.t_master("BPMN", "End Event", 1000.0, 300.0, Some("")).unwrap();
+        let t4 = self.t_master("BPMN", "Task", 850.0, 500.0, Some("Backorder")).unwrap();
+        self.t_connect(&s, &t1, "", "straight");
+        self.t_connect(&t1, &t2, "", "straight");
+        self.t_connect(&t2, &g, "", "straight");
+        self.t_connect(&g, &t3, "In stock", "straight");
+        self.t_connect(&t3, &e, "", "straight");
+        self.t_connect(&g, &t4, "Out of stock", "straight");
+        self.t_connect(&t4, &t3, "", "curved");
+    }
+
+    fn tpl_erd(&mut self) {
+        self.t_title("ER Diagram");
+        let cust = self.t_master("ERD", "Entity", 240.0, 320.0, Some("Customer")).unwrap();
+        let rel = self.t_master("ERD", "Relationship", 480.0, 320.0, Some("places")).unwrap();
+        let ord = self.t_master("ERD", "Entity", 720.0, 320.0, Some("Order")).unwrap();
+        self.t_connect(&cust, &rel, "1", "straight");
+        self.t_connect(&rel, &ord, "N", "straight");
+        let a1 = self.t_master("ERD", "Attribute", 240.0, 160.0, Some("cust_id")).unwrap();
+        let a2 = self.t_master("ERD", "Attribute", 240.0, 490.0, Some("name")).unwrap();
+        let a3 = self.t_master("ERD", "Attribute", 720.0, 160.0, Some("order_id")).unwrap();
+        let a4 = self.t_master("ERD", "Attribute", 720.0, 490.0, Some("total")).unwrap();
+        self.t_connect(&a1, &cust, "", "straight");
+        self.t_connect(&a2, &cust, "", "straight");
+        self.t_connect(&a3, &ord, "", "straight");
+        self.t_connect(&a4, &ord, "", "straight");
+    }
+
+    fn tpl_floorplan(&mut self) {
+        self.t_title("Floor Plan");
+        for i in 0..5 {
+            let cx = 180.0 + i as f32 * 160.0;
+            self.t_master("Floor Plan", "Wall", cx, 140.0, Some(""));
+            if i != 2 { self.t_master("Floor Plan", "Wall", cx, 620.0, Some("")); }
+        }
+        self.t_master("Floor Plan", "Door", 500.0, 620.0, Some(""));
+        for cy in [220.0, 380.0, 540.0] {
+            self.t_master_rot("Floor Plan", "Wall", 100.0, cy, 90.0, Some(""));
+            self.t_master_rot("Floor Plan", "Wall", 900.0, cy, 90.0, Some(""));
+        }
+        for cy in [220.0, 380.0] {
+            self.t_master_rot("Floor Plan", "Wall", 640.0, cy, 90.0, Some(""));
+        }
+        self.t_master("Floor Plan", "Bed", 210.0, 250.0, Some(""));
+        self.t_master("Floor Plan", "Table", 430.0, 300.0, Some(""));
+        self.t_master("Floor Plan", "Sofa", 300.0, 520.0, Some(""));
+        self.t_master("Floor Plan", "Toilet", 790.0, 240.0, Some(""));
+        self.t_master("Floor Plan", "Sink", 790.0, 370.0, Some(""));
+        self.t_master("Floor Plan", "Bathtub", 770.0, 540.0, Some(""));
+        self.t_text(150.0, 155.0, 160.0, 28.0, "Bedroom", 13.0);
+        self.t_text(690.0, 155.0, 160.0, 28.0, "Bathroom", 13.0);
+        self.t_text(280.0, 575.0, 200.0, 28.0, "Living Room", 13.0);
+    }
+
+    fn tpl_rack(&mut self) {
+        self.t_title("Rack Diagram");
+        self.t_text(130.0, 84.0, 220.0, 28.0, "Rack A", 14.0);
+        self.t_shape("rect", 130.0, 120.0, 220.0, 600.0, "", "#f7f7f7", "#666666");
+        self.t_master("Rack", "Patch Panel", 240.0, 160.0, Some("Patch Panel")).unwrap();
+        for (i, n) in ["Web Server", "App Server", "DB Server"].iter().enumerate() {
+            self.t_master("Rack", "Rack Server", 240.0, 225.0 + i as f32 * 55.0, Some(n));
+        }
+        self.t_master("Rack", "Blank Panel", 240.0, 390.0, Some(""));
+        self.t_master("Rack", "UPS", 240.0, 660.0, Some("UPS"));
+        self.t_text(480.0, 84.0, 220.0, 28.0, "Rack B", 14.0);
+        self.t_shape("rect", 480.0, 120.0, 220.0, 600.0, "", "#f7f7f7", "#666666");
+        self.t_master("Rack", "Rack Cabinet", 590.0, 300.0, Some(""));
+        self.t_text(760.0, 200.0, 300.0, 90.0,
+                    "Drag more units from the\nShapes pane (Rack category)\ninto each rack.", 12.0);
+    }
+
+    fn tpl_timeline(&mut self) {
+        self.t_title("Timeline");
+        let mut svg = String::from("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1000 120\">");
+        svg.push_str("<line x1=\"20\" y1=\"60\" x2=\"980\" y2=\"60\" stroke=\"#404040\" stroke-width=\"3\"/>");
+        let cols = ["#2b579a", "#3aa79c", "#e8873a", "#b85450", "#9673a6"];
+        for (i, cx) in [120.0, 320.0, 520.0, 720.0, 920.0].iter().enumerate() {
+            svg.push_str(&format!("<circle cx=\"{cx}\" cy=\"60\" r=\"15\" fill=\"{}\"/>", cols[i]));
+        }
+        svg.push_str("</svg>");
+        self.t_svg("Timeline", svg, 60.0, 340.0, 1000.0, 120.0);
+        let events = ["2021\nKickoff", "2022\nDesign", "2023\nBuild", "2024\nLaunch", "2025\nGrowth"];
+        for (i, ev) in events.iter().enumerate() {
+            let cx = 60.0 + (120.0 + i as f32 * 200.0);
+            if i % 2 == 0 {
+                self.t_text(cx - 80.0, 250.0, 160.0, 56.0, ev, 13.0);
+            } else {
+                self.t_text(cx - 80.0, 480.0, 160.0, 56.0, ev, 13.0);
+            }
+        }
+    }
+
+    fn tpl_steps(&mut self) {
+        self.t_title("Process Steps");
+        let cols = ["#2b579a", "#3aa79c", "#e8873a", "#b85450", "#9673a6"];
+        let names = ["1. Plan", "2. Design", "3. Build", "4. Test", "5. Launch"];
+        let mut prev: Option<String> = None;
+        for i in 0..5 {
+            let id = self.t_shape("rounded_rect", 60.0 + i as f32 * 205.0, 400.0 - i as f32 * 55.0,
+                                  180.0, 64.0, names[i], cols[i], cols[i]);
+            if let Some(p) = &prev { self.t_connect(p, &id, "", "straight"); }
+            prev = Some(id);
+        }
+    }
+
+    fn tpl_pyramid(&mut self) {
+        self.t_title("Pyramid");
+        let cols = ["#2b579a", "#3aa79c", "#e8873a", "#b85450"];
+        let mut svg = String::from("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 500 330\">");
+        for i in 0..4 {
+            let tw = 90.0 + i as f32 * 110.0;
+            let bw = 90.0 + (i + 1) as f32 * 110.0;
+            let y = 8.0 + i as f32 * 79.0;
+            svg.push_str(&format!(
+                "<polygon points=\"{:.0},{y} {:.0},{y} {:.0},{:.0} {:.0},{:.0}\" fill=\"{}\"/>",
+                250.0 - tw / 2.0, 250.0 + tw / 2.0, 250.0 + bw / 2.0, y + 72.0, 250.0 - bw / 2.0, y + 72.0, cols[i]));
+            svg.push_str(&format!("<line x1=\"{:.0}\" y1=\"{:.0}\" x2=\"492\" y2=\"{:.0}\" stroke=\"#999999\" stroke-width=\"1.5\"/>",
+                                   250.0 + bw / 2.0, y + 36.0, y + 36.0));
+        }
+        svg.push_str("</svg>");
+        self.t_svg("Pyramid", svg, 140.0, 150.0, 500.0, 330.0);
+        for (i, n) in ["Vision", "Strategy", "Tactics", "Operations"].iter().enumerate() {
+            self.t_text(665.0, 150.0 + 8.0 + i as f32 * 76.0, 240.0, 40.0, n, 15.0);
+        }
+    }
+
+    fn tpl_cycle(&mut self) {
+        self.t_title("Cycle Diagram (PDCA)");
+        let spots = [(561.0, 190.0, "Plan", "#dae8fc"), (890.0, 410.0, "Do", "#d5e8d4"),
+                     (561.0, 630.0, "Check", "#fff2cc"), (232.0, 410.0, "Act", "#f8cecc")];
+        let mut ids = Vec::new();
+        for (cx, cy, n, f) in spots {
+            ids.push(self.t_shape("ellipse", cx - 90.0, cy - 42.0, 180.0, 84.0, n, f, "#666666"));
+        }
+        for i in 0..4 {
+            self.t_connect(&ids[i], &ids[(i + 1) % 4], "", "curved");
+        }
+    }
+
+    fn tpl_funnel(&mut self) {
+        self.t_title("Sales Funnel");
+        let cols = ["#2b579a", "#3aa79c", "#e8873a", "#b85450"];
+        let mut svg = String::from("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 460 340\">");
+        for i in 0..4 {
+            let tw = 440.0 - i as f32 * 90.0;
+            let bw = 440.0 - (i + 1) as f32 * 90.0;
+            let y = 4.0 + i as f32 * 82.0;
+            svg.push_str(&format!(
+                "<polygon points=\"{:.0},{y} {:.0},{y} {:.0},{:.0} {:.0},{:.0}\" fill=\"{}\"/>",
+                230.0 - tw / 2.0, 230.0 + tw / 2.0, 230.0 + bw / 2.0, y + 74.0, 230.0 - bw / 2.0, y + 74.0, cols[i]));
+        }
+        svg.push_str("</svg>");
+        self.t_svg("Funnel", svg, 170.0, 160.0, 460.0, 340.0);
+        let labels = ["Visitors - 10,000", "Leads - 4,200", "Opportunities - 1,150", "Customers - 320"];
+        for (i, n) in labels.iter().enumerate() {
+            self.t_text(290.0, 160.0 + 4.0 + i as f32 * 82.0 + 22.0, 220.0, 34.0, n, 13.0);
+        }
+    }
+
+    fn tpl_venn(&mut self) {
+        self.t_title("Venn Diagram");
+        let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 460 420\">\
+                   <circle cx=\"170\" cy=\"150\" r=\"120\" fill=\"#2b579a\" fill-opacity=\"0.45\"/>\
+                   <circle cx=\"290\" cy=\"150\" r=\"120\" fill=\"#3aa79c\" fill-opacity=\"0.45\"/>\
+                   <circle cx=\"230\" cy=\"255\" r=\"120\" fill=\"#e8873a\" fill-opacity=\"0.45\"/></svg>";
+        self.t_svg("Venn", svg.into(), 300.0, 160.0, 460.0, 420.0);
+        self.t_text(330.0, 230.0, 120.0, 30.0, "Quality", 14.0);
+        self.t_text(610.0, 230.0, 120.0, 30.0, "Speed", 14.0);
+        self.t_text(470.0, 480.0, 120.0, 30.0, "Cost", 14.0);
+        self.t_text(470.0, 350.0, 120.0, 30.0, "Balance", 14.0);
+    }
+
+    fn tpl_compare(&mut self) {
+        self.t_title("Pros and Cons");
+        self.t_shape("rounded_rect", 80.0, 140.0, 460.0, 420.0,
+                     "PROS\n\n+ Lower cost\n+ Faster setup\n+ Easy to maintain\n+ Scales quickly",
+                     "#dff5e1", "#3aa79c");
+        self.t_shape("rounded_rect", 580.0, 140.0, 460.0, 420.0,
+                     "CONS\n\n- Less control\n- Monthly fee\n- Vendor lock-in\n- Needs internet",
+                     "#fde3e3", "#b85450");
+    }
+
+    fn tpl_swot(&mut self) {
+        self.t_title("SWOT Analysis");
+        self.t_shape("rounded_rect", 70.0, 120.0, 480.0, 250.0,
+                     "STRENGTHS\n\n- Strong brand\n- Loyal customers\n- Skilled team", "#dff5e1", "#3aa79c");
+        self.t_shape("rounded_rect", 570.0, 120.0, 480.0, 250.0,
+                     "WEAKNESSES\n\n- Small budget\n- Old tooling\n- Few staff", "#dbeafe", "#2b579a");
+        self.t_shape("rounded_rect", 70.0, 400.0, 480.0, 250.0,
+                     "OPPORTUNITIES\n\n- New markets\n- Partnerships\n- Automation", "#fef3c7", "#d79b00");
+        self.t_shape("rounded_rect", 570.0, 400.0, 480.0, 250.0,
+                     "THREATS\n\n- Competitors\n- Price pressure\n- Regulation", "#fee2e2", "#b85450");
+    }
+
+    fn tpl_gantt(&mut self) {
+        self.t_title("Project Gantt");
+        for w in 0..6 {
+            self.t_text(250.0 + w as f32 * 135.0, 116.0, 120.0, 28.0,
+                        &format!("Week {}", w + 1), 12.0);
+        }
+        let tasks = [("Planning", 0.0, 2.0, "#2b579a"), ("Design", 1.0, 2.0, "#3aa79c"),
+                     ("Build", 2.0, 3.0, "#e8873a"), ("Test", 4.0, 1.0, "#b85450"),
+                     ("Launch", 5.0, 1.0, "#9673a6")];
+        for (i, (n, start, len, col)) in tasks.iter().enumerate() {
+            let y = 165.0 + i as f32 * 64.0;
+            self.t_text(50.0, y, 180.0, 34.0, n, 13.0);
+            self.t_shape("rounded_rect", 250.0 + start * 135.0, y, len * 135.0 - 12.0, 34.0, "", col, col);
+        }
+    }
+
+    fn tpl_kanban(&mut self) {
+        self.t_title("Kanban Board");
+        let cols: [(&str, &[&str]); 3] = [("To Do", &["Research", "Draft spec", "Book review"]),
+                    ("In Progress", &["Prototype", "User testing"]),
+                    ("Done", &["Kickoff", "Budget approved"])];
+        for (i, (name, cards)) in cols.iter().enumerate() {
+            let x = 60.0 + i as f32 * 340.0;
+            self.t_shape("rect", x, 120.0, 320.0, 580.0, "", "#f2f2f2", "#cccccc");
+            self.t_text(x + 10.0, 132.0, 300.0, 34.0, name, 15.0);
+            for (j, card) in cards.iter().enumerate() {
+                self.t_shape("rounded_rect", x + 16.0, 190.0 + j as f32 * 92.0, 288.0, 76.0,
+                             card, "#ffffff", "#999999");
+            }
+        }
+    }
+
+    fn tpl_mind(&mut self) {
+        let center = self.t_shape("ellipse", 476.0, 337.0, 170.0, 90.0, "Central Idea", "#dae8fc", "#6c8ebf");
+        let branches = [(140.0, 140.0, "Branch 1"), (140.0, 580.0, "Branch 2"),
+                        (880.0, 140.0, "Branch 3"), (880.0, 580.0, "Branch 4"),
+                        (480.0, 110.0, "Branch 5"), (480.0, 610.0, "Branch 6")];
+        for (cx, cy, n) in branches {
+            let b = self.t_shape("ellipse", cx - 75.0, cy - 35.0, 150.0, 70.0, n, "#fff2cc", "#d6b656");
+            self.t_connect(&center, &b, "", "curved");
+        }
+        self.t_text(60.0, 22.0, 1000.0, 42.0, "Mind Map", 20.0);
+    }
+
+    fn tpl_fishbone(&mut self, title: &str, top: &[&str], bot: &[&str]) {
+        self.t_title(title);
+        let n = top.len().max(bot.len());
+        let xs: Vec<f32> = if n == 2 { vec![280.0, 560.0] } else { vec![170.0, 400.0, 620.0] };
+        let mut svg = String::from("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 900 460\">");
+        svg.push_str("<line x1=\"20\" y1=\"230\" x2=\"800\" y2=\"230\" stroke=\"#404040\" stroke-width=\"4\"/>");
+        svg.push_str("<polygon points=\"800,200 872,230 800,260\" fill=\"#404040\"/>");
+        for (i, x) in xs.iter().enumerate() {
+            if i < top.len() {
+                svg.push_str(&format!("<line x1=\"{x}\" y1=\"230\" x2=\"{:.0}\" y2=\"52\" stroke=\"#404040\" stroke-width=\"3\"/>", x - 70.0));
+                for s in 0..2 {
+                    let yy = 150.0 - s as f32 * 45.0;
+                    let xx = x - 25.0 - s as f32 * 18.0;
+                    svg.push_str(&format!("<line x1=\"{xx}\" y1=\"{yy}\" x2=\"{:.0}\" y2=\"{yy}\" stroke=\"#808080\" stroke-width=\"2\"/>", xx + 52.0));
+                }
+            }
+            if i < bot.len() {
+                svg.push_str(&format!("<line x1=\"{x}\" y1=\"230\" x2=\"{:.0}\" y2=\"408\" stroke=\"#404040\" stroke-width=\"3\"/>", x - 70.0));
+                for s in 0..2 {
+                    let yy = 310.0 + s as f32 * 45.0;
+                    let xx = x - 25.0 - s as f32 * 18.0;
+                    svg.push_str(&format!("<line x1=\"{xx}\" y1=\"{yy}\" x2=\"{:.0}\" y2=\"{yy}\" stroke=\"#808080\" stroke-width=\"2\"/>", xx + 52.0));
+                }
+            }
+        }
+        svg.push_str("</svg>");
+        self.t_svg("Fishbone", svg, 80.0, 180.0, 900.0, 430.0);
+        self.t_shape("rounded_rect", 905.0, 355.0, 150.0, 80.0, "Problem", "#f8cecc", "#b85450");
+        for (i, x) in xs.iter().enumerate() {
+            if i < top.len() {
+                self.t_text(x - 60.0, 192.0, 170.0, 30.0, top[i], 14.0);
+            }
+            if i < bot.len() {
+                self.t_text(x - 60.0, 570.0, 170.0, 30.0, bot[i], 14.0);
+            }
+        }
     }
 }
