@@ -48,7 +48,7 @@ impl VmapApp {
                     }
                 }
             }
-            if ui.button("💾 Save Map…").clicked() {
+            if ui.button("🖫 Save Map…").clicked() {
                 if let Some(path) = rfd::FileDialog::new()
                     .set_file_name("map.vmap.json")
                     .add_filter("vMAP Mind Map", &["json"]).save_file() {
@@ -100,5 +100,57 @@ fn main() -> eframe::Result<()> {
             .with_title("Drawing1 — vMAP-Studio 2.1"),
         ..Default::default()
     };
-    eframe::run_native("vMAP-Studio 2.1", options, Box::new(|_cc| Ok(Box::new(VmapApp::new()))))
+    eframe::run_native("vMAP-Studio 2.1", options, Box::new(|cc| {
+        cc.egui_ctx.set_fonts(icon_fonts());
+        Ok(Box::new(VmapApp::new()))
+    }))
+}
+
+/// egui's bundled fonts lack most symbol/emoji glyphs, which made the
+/// ribbon icons render as empty boxes. DejaVu Sans and Noto Sans
+/// Symbols 2 are registered as fallback families so every icon glyph
+/// resolves. The fonts travel with the repo base64-encoded (the GitHub
+/// snapshot push is text-only) and are decoded once at startup.
+fn icon_fonts() -> egui::FontDefinitions {
+    let mut fonts = egui::FontDefinitions::default();
+    for (name, encoded) in [
+        ("dejavu", include_str!("../assets/DejaVuSans.ttf.b64")),
+        ("symbols2", include_str!("../assets/NotoSansSymbols2-Regular.ttf.b64")),
+    ] {
+        fonts.font_data.insert(
+            name.to_owned(),
+            egui::FontData::from_owned(base64_decode(encoded)),
+        );
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            if let Some(entries) = fonts.families.get_mut(&family) {
+                entries.push(name.to_owned());
+            }
+        }
+    }
+    fonts
+}
+
+fn base64_decode(text: &str) -> Vec<u8> {
+    let mut table = [255u8; 256];
+    for (i, c) in b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        .iter().enumerate()
+    {
+        table[*c as usize] = i as u8;
+    }
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for byte in text.bytes() {
+        let value = table[byte as usize];
+        if value == 255 {
+            continue;
+        }
+        buf = (buf << 6) | value as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    out
 }

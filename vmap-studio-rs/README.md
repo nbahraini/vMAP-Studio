@@ -14,6 +14,11 @@ the second mode (top-left switch).
 
 ## What's ported
 
+- **Drag-and-drop** — drag stencils from the Shapes pane straight onto
+  the canvas (with a ghost preview), or click a stencil, then click
+  the canvas. Ribbon icons use bundled DejaVu Sans + Noto Sans
+  Symbols 2 fallback fonts (base64 in `assets/`, decoded at startup)
+  so no icon renders as an empty box.
 - **Full Visio Home ribbon** — Clipboard (Paste, Cut, Copy, Format
   Painter, plus Ctrl+C/X/V), Font (family, size list, grow/shrink,
   bold/italic/underline/strikethrough, text case, font colour),

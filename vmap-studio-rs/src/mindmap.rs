@@ -149,8 +149,8 @@ impl MindmapApp {
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         // Toolbar row
         ui.horizontal(|ui| {
-            if ui.button("➕ Subtopic (Tab)").clicked() { self.add_child(); }
-            if ui.button("➕ Sibling (Enter)").clicked() { self.add_sibling(); }
+            if ui.button("✚ Subtopic (Tab)").clicked() { self.add_child(); }
+            if ui.button("✚ Sibling (Enter)").clicked() { self.add_sibling(); }
             if ui.button("🗑 Delete (Del)").clicked() { self.delete_selected(); }
             ui.separator();
             ui.label("Zoom");

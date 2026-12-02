@@ -258,15 +258,15 @@ impl DiagramApp {
                 "File" => {
                     if ui.button("🗎\nNew").clicked() { self.new_document(); }
                     if ui.button("🗁\nOpen").clicked() { self.open_dialog(); }
-                    if ui.button("💾\nSave").clicked() { self.save_dialog(); }
+                    if ui.button("🖫\nSave").clicked() { self.save_dialog(); }
                     if ui.button("🖼\nExport SVG").clicked() { self.export_svg_dialog(); }
                 }
                 "Insert" => {
-                    if ui.button("🤖\nAI Diagram…").clicked() {
+                    if ui.button("✦\nAI Diagram…").clicked() {
                         self.ai_modify = false;
                         self.ai_open = true;
                     }
-                    if ui.button("✨\nAI Modify…").clicked() {
+                    if ui.button("✦\nAI Modify…").clicked() {
                         self.ai_modify = true;
                         self.ai_open = true;
                     }
@@ -276,7 +276,7 @@ impl DiagramApp {
                         self.export_open = true;
                     }
                     ui.separator();
-                    if ui.button("📄\nNew Page").clicked() {
+                    if ui.button("🗎\nNew Page").clicked() {
                         let n = self.doc.pages.len() + 1;
                         self.doc.pages.push(model::Page::new(&format!("Page {n}")));
                         self.doc.current = self.doc.pages.len() - 1;
@@ -324,7 +324,7 @@ impl DiagramApp {
                                 }
                             }
                         }
-                        if ui.button("＋ Layer").clicked() {
+                        if ui.button("+ Layer").clicked() {
                             let n = self.doc.page().layers.len() + 1;
                             self.doc.page_mut().layers.push(model::Layer {
                                 name: format!("Layer {n}"), visible: true, locked: false });
@@ -355,7 +355,7 @@ impl DiagramApp {
                     self.selection.clear();
                 }
             }
-            if ui.button("＋").clicked() {
+            if ui.button("+").clicked() {
                 let n = self.doc.pages.len() + 1;
                 self.doc.pages.push(model::Page::new(&format!("Page {n}")));
                 self.doc.current = self.doc.pages.len() - 1;
@@ -376,6 +376,10 @@ impl DiagramApp {
         if let Some(master) = &self.placing {
             ui.colored_label(egui::Color32::from_rgb(0xB0, 0x60, 0x00),
                              format!("Placing: {} — click the canvas", master.name));
+        } else {
+            ui.label(egui::RichText::new(
+                "Drag a shape onto the canvas, or click it, then click the canvas.")
+                .small().weak());
         }
         ui.separator();
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -404,18 +408,27 @@ impl DiagramApp {
     }
 
     fn shape_button(&self, ui: &mut egui::Ui, master: &Master) -> bool {
-        let (rect, response) = ui.allocate_exact_size(egui::vec2(88.0, 62.0), egui::Sense::click());
-        let painter = ui.painter();
-        if response.hovered() {
-            painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(0xDD, 0xE8, 0xF5));
-        }
-        let icon_rect = egui::Rect::from_center_size(
-            egui::pos2(rect.center().x, rect.min.y + 20.0), egui::vec2(46.0, 30.0));
-        draw_master_icon(painter, master, icon_rect);
-        painter.text(egui::pos2(rect.center().x, rect.max.y - 8.0),
-                     egui::Align2::CENTER_CENTER, &master.name,
-                     egui::FontId::proportional(9.5), ui.visuals().text_color());
-        response.clicked()
+        // Each stencil is a drag source: drag it onto the canvas to drop
+        // the shape there, or click it and then click the canvas.
+        let response = ui.dnd_drag_source(
+            egui::Id::new(("master_drag", &master.id)),
+            master.clone(),
+            |ui| {
+                let (rect, _) = ui.allocate_exact_size(
+                    egui::vec2(88.0, 62.0), egui::Sense::hover());
+                let painter = ui.painter();
+                if ui.rect_contains_pointer(rect) {
+                    painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(0xDD, 0xE8, 0xF5));
+                }
+                let icon_rect = egui::Rect::from_center_size(
+                    egui::pos2(rect.center().x, rect.min.y + 20.0), egui::vec2(46.0, 30.0));
+                draw_master_icon(painter, master, icon_rect);
+                painter.text(egui::pos2(rect.center().x, rect.max.y - 8.0),
+                             egui::Align2::CENTER_CENTER, &master.name,
+                             egui::FontId::proportional(9.5), ui.visuals().text_color());
+            },
+        );
+        response.response.clicked()
     }
 
     fn props_pane(&mut self, ui: &mut egui::Ui) {
@@ -573,7 +586,26 @@ impl DiagramApp {
         }
         // Pointer handling
         let pointer = response.interact_pointer_pos();
-        let to_doc = |p: egui::Pos2| egui::pos2((p.x - origin.x) / self.zoom, (p.y - origin.y) / self.zoom);
+        let to_doc = { let z = self.zoom; move |p: egui::Pos2| egui::pos2((p.x - origin.x) / z, (p.y - origin.y) / z) };
+        // Drag-and-drop from the Shapes pane: ghost preview while a
+        // stencil hovers over the canvas, place it where it is dropped.
+        if let Some(payload) = egui::DragAndDrop::payload::<Master>(ui.ctx()) {
+            if let Some(pos) = pointer {
+                let ghost = egui::Rect::from_center_size(
+                    pos, egui::vec2(payload.width, payload.height) * self.zoom);
+                painter.rect_filled(ghost, 4.0,
+                    egui::Color32::from_rgba_unmultiplied(0x6C, 0x8E, 0xBF, 70));
+                painter.rect_stroke(ghost, 4.0,
+                    egui::Stroke::new(1.0, egui::Color32::from_rgb(0x6C, 0x8E, 0xBF)));
+            }
+        }
+        if let Some(master) = response.dnd_release_payload::<Master>() {
+            if let Some(pos) = pointer
+                .or_else(|| ui.ctx().input(|i| i.pointer.interact_pos())) {
+                let doc_pos = to_doc(pos);
+                self.place_master(&master, doc_pos);
+            }
+        }
         if response.double_clicked() {
             if let Some(pos) = pointer {
                 let doc_pos = to_doc(pos);
@@ -1415,7 +1447,7 @@ impl DiagramApp {
                 });
                 ui.vertical(|ui| {
                     if ui.button("✂ Cut").clicked() { self.copy_selection(true); }
-                    if ui.button("⧉ Copy").clicked() { self.copy_selection(false); }
+                    if ui.button("❐ Copy").clicked() { self.copy_selection(false); }
                     let armed = self.format_armed;
                     if ui.selectable_label(armed, "🖌 Format Painter").clicked() {
                         if armed {
@@ -1820,7 +1852,7 @@ impl DiagramApp {
                                 }
                             }
                         });
-                        if ui.button("＋ New Layer").clicked() {
+                        if ui.button("+ New Layer").clicked() {
                             let n = self.doc.page().layers.len() + 1;
                             self.doc.page_mut().layers.push(model::Layer {
                                 name: format!("Layer {n}"), visible: true, locked: false });
