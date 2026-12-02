@@ -14,6 +14,16 @@ the second mode (top-left switch).
 
 ## What's ported
 
+- **Full Visio Home ribbon** — Clipboard (Paste, Cut, Copy, Format
+  Painter, plus Ctrl+C/X/V), Font (family, size list, grow/shrink,
+  bold/italic/underline/strikethrough, text case, font colour),
+  Paragraph (align, bullets, numbering, indent, vertical text), Tools
+  (Pointer, Connector, Text, quick Shape menu, Connection Points),
+  Shape Styles (Quick Styles gallery, Fill, Line, Effects/Shadow),
+  Arrange (Align, Distribute, Position/flip/rotate, Bring to
+  Front/Forward, Send to Back/Backward, Group/Ungroup) and Editing
+  (Change Shape, Find & Replace, Layers, Select all/none/invert/by
+  type). Multi-select with Shift+click; groups drag together.
 - **Diagram editor** — all 94 stencil masters in 12 categories
   (Basic, Flowchart, BPMN, UML, Network, ERD, Electrical, P&ID, HVAC,
   Floor Plan, Rack, Storage/SAN) with the original SVG artwork rendered

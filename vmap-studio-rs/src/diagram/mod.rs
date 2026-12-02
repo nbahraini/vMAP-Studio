@@ -14,20 +14,91 @@ use std::sync::mpsc;
 enum Tool {
     Pointer,
     Connector,
+    Text,
+}
+
+/// Style attributes carried by Copy Style / Format Painter and Quick Styles.
+#[derive(Clone)]
+pub struct StyleAttrs {
+    fill: String,
+    stroke: String,
+    line_width: f32,
+    font_size: f32,
+    text_color: String,
+    font_family: String,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    strike: bool,
+}
+
+fn ex_str<'a>(shape: &'a Shape, key: &str) -> Option<&'a str> {
+    shape.extras.get(key).and_then(|v| v.as_str())
+}
+
+fn ex_bool(shape: &Shape, key: &str) -> bool {
+    shape.extras.get(key).and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+fn ex_f32(shape: &Shape, key: &str, default: f32) -> f32 {
+    shape.extras.get(key).and_then(|v| v.as_f64()).map(|v| v as f32).unwrap_or(default)
+}
+
+fn set_ex(shape: &mut Shape, key: &str, value: serde_json::Value) {
+    if !shape.extras.is_object() {
+        shape.extras = serde_json::json!({});
+    }
+    shape.extras[key] = value;
+}
+
+fn style_of(shape: &Shape) -> StyleAttrs {
+    StyleAttrs {
+        fill: shape.fill.clone(),
+        stroke: shape.stroke.clone(),
+        line_width: shape.line_width,
+        font_size: shape.font_size,
+        text_color: ex_str(shape, "text_color").unwrap_or("#000000").to_string(),
+        font_family: ex_str(shape, "font_family").unwrap_or("proportional").to_string(),
+        bold: ex_bool(shape, "bold"),
+        italic: ex_bool(shape, "italic"),
+        underline: ex_bool(shape, "underline"),
+        strike: ex_bool(shape, "strike"),
+    }
+}
+
+fn apply_style(shape: &mut Shape, style: &StyleAttrs) {
+    shape.fill = style.fill.clone();
+    shape.stroke = style.stroke.clone();
+    shape.line_width = style.line_width;
+    shape.font_size = style.font_size;
+    set_ex(shape, "text_color", serde_json::json!(style.text_color));
+    set_ex(shape, "font_family", serde_json::json!(style.font_family));
+    set_ex(shape, "bold", serde_json::json!(style.bold));
+    set_ex(shape, "italic", serde_json::json!(style.italic));
+    set_ex(shape, "underline", serde_json::json!(style.underline));
+    set_ex(shape, "strike", serde_json::json!(style.strike));
 }
 
 pub struct DiagramApp {
     pub doc: DiagramDocument,
     masters: Vec<Master>,
-    selected: Option<String>,
+    selection: Vec<String>,
     tool: Tool,
+    clipboard: Vec<Shape>,
+    format_style: Option<StyleAttrs>,
+    format_armed: bool,
+    show_conn_points: bool,
+    find_open: bool,
+    find_text: String,
+    replace_text: String,
+    find_hits: Vec<String>,
+    find_idx: usize,
     connect_from: Option<String>,
     placing: Option<Master>,
     search: String,
     pan: egui::Vec2,
     zoom: f32,
-    drag_shape: Option<String>,
-    drag_offset: egui::Vec2,
+    drag_map: Option<(egui::Pos2, Vec<(String, f32, f32)>)>,
     resizing: Option<String>,
     editing: Option<String>,
     ribbon_tab: String,
@@ -62,9 +133,13 @@ impl DiagramApp {
         doc.masters = masters.clone();
         DiagramApp {
             doc, masters,
-            selected: None, tool: Tool::Pointer, connect_from: None, placing: None,
+            selection: Vec::new(), tool: Tool::Pointer, connect_from: None, placing: None,
+            clipboard: Vec::new(), format_style: None, format_armed: false,
+            show_conn_points: false,
+            find_open: false, find_text: String::new(), replace_text: String::new(),
+            find_hits: Vec::new(), find_idx: 0,
             search: String::new(), pan: egui::Vec2::ZERO, zoom: 1.0,
-            drag_shape: None, drag_offset: egui::Vec2::ZERO, resizing: None,
+            drag_map: None, resizing: None,
             editing: None, ribbon_tab: "Home".into(),
             show_grid: true, show_rulers: true, show_props: true,
             default_fill: "#dae8fc".into(), default_stroke: "#6c8ebf".into(),
@@ -91,7 +166,7 @@ impl DiagramApp {
     pub fn new_document(&mut self) {
         self.doc = DiagramDocument::new();
         self.doc.masters = self.masters.clone();
-        self.selected = None;
+        self.selection.clear();
         self.status = "New diagram.".into();
     }
 
@@ -125,7 +200,7 @@ impl DiagramApp {
                             }
                         }
                         self.doc = doc;
-                        self.selected = None;
+                        self.selection.clear();
                         self.status = format!("Opened {}", path.display());
                     }
                     Err(e) => self.status = format!("Open failed: {e}"),
@@ -156,7 +231,7 @@ impl DiagramApp {
         egui::TopBottomPanel::bottom("pagebar").show_inside(ui, |ui| self.page_bar(ui));
         egui::SidePanel::left("shapes_pane").resizable(true).default_width(215.0)
             .show_inside(ui, |ui| self.shapes_pane(ui));
-        if self.show_props && self.selected.is_some() {
+        if self.show_props && !self.selection.is_empty() {
             egui::SidePanel::right("props_pane").resizable(true).default_width(230.0)
                 .show_inside(ui, |ui| self.props_pane(ui));
         }
@@ -175,6 +250,9 @@ impl DiagramApp {
             ui.label(egui::RichText::new(&self.doc.title).strong());
         });
         ui.separator();
+        egui::ScrollArea::horizontal().id_salt("ribbon_scroll").max_height(104.0)
+            .show(ui, |ui| {
+        ui.set_min_width(1980.0);
         ui.horizontal(|ui| {
             match self.ribbon_tab.as_str() {
                 "File" => {
@@ -262,56 +340,10 @@ impl DiagramApp {
                     if ui.button("100%").clicked() { self.zoom = 1.0; self.pan = egui::Vec2::ZERO; }
                     ui.add(egui::Slider::new(&mut self.zoom, 0.25..=2.5).text("Zoom"));
                 }
-                _ => {
-                    // Home
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            if ui.selectable_label(self.tool == Tool::Pointer, "➤ Pointer").clicked() {
-                                self.tool = Tool::Pointer;
-                                self.connect_from = None;
-                            }
-                            if ui.selectable_label(self.tool == Tool::Connector, "↗ Connector").clicked() {
-                                self.tool = Tool::Connector;
-                            }
-                        });
-                        ui.label("Tools");
-                    });
-                    ui.separator();
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            if ui.button("Duplicate").clicked() { self.duplicate_selected(); }
-                            if ui.button("Delete").clicked() { self.delete_selected(); }
-                        });
-                        ui.label("Edit");
-                    });
-                    ui.separator();
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            if ui.button("Bring to Front").clicked() { self.reorder_selected(true); }
-                            if ui.button("Send to Back").clicked() { self.reorder_selected(false); }
-                        });
-                        ui.label("Arrange");
-                    });
-                    ui.separator();
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.label("Connector:");
-                            let mut style = self.doc.page().connectors.last()
-                                .map(|c| c.style.clone()).unwrap_or_else(|| "right_angle".into());
-                            egui::ComboBox::from_id_salt("connstyle")
-                                .selected_text(style.clone())
-                                .show_ui(ui, |ui| {
-                                    for s in ["straight", "right_angle", "curved"] {
-                                        ui.selectable_value(&mut style, s.to_string(), s);
-                                    }
-                                });
-                            self.pending_connector_style = style;
-                        });
-                        ui.label("Style for next connector");
-                    });
-                }
+                _ => { self.home_ribbon(ui); }
             }
         });
+            });
     }
 
     fn page_bar(&mut self, ui: &mut egui::Ui) {
@@ -320,7 +352,7 @@ impl DiagramApp {
             for (i, name) in pages.iter().enumerate() {
                 if ui.selectable_label(self.doc.current == i, name).clicked() {
                     self.doc.current = i;
-                    self.selected = None;
+                    self.selection.clear();
                 }
             }
             if ui.button("＋").clicked() {
@@ -387,7 +419,7 @@ impl DiagramApp {
     }
 
     fn props_pane(&mut self, ui: &mut egui::Ui) {
-        let Some(sel) = self.selected.clone() else { return };
+        let Some(sel) = self.selection.first().cloned() else { return };
         ui.heading("Properties");
         let page = self.doc.page_mut();
         let Some(shape) = page.shapes.iter_mut().find(|s| s.id == sel) else { return };
@@ -499,13 +531,27 @@ impl DiagramApp {
             if hidden.contains(&shape.layer) { continue; }
             let rect = shape_screen_rect(shape, origin, self.zoom);
             draw_shape(&painter, shape, rect, &self.masters);
-            if self.selected.as_deref() == Some(shape.id.as_str()) {
+            if self.selection.contains(&shape.id) {
                 painter.rect_stroke(rect.expand(2.0), 0.0,
                     egui::Stroke::new(1.5, egui::Color32::from_rgb(0x1F, 0x6F, 0xD2)));
                 let handle = egui::Rect::from_center_size(rect.max, egui::vec2(9.0, 9.0));
                 painter.rect_filled(handle, 1.0, egui::Color32::WHITE);
                 painter.rect_stroke(handle, 1.0,
                     egui::Stroke::new(1.0, egui::Color32::from_rgb(0x1F, 0x6F, 0xD2)));
+            }
+        }
+        if self.show_conn_points {
+            let ink = egui::Color32::from_rgb(0xC0, 0x00, 0x00);
+            for shape in &page.shapes {
+                if hidden.contains(&shape.layer) { continue; }
+                let rect = shape_screen_rect(shape, origin, self.zoom);
+                for c in [rect.center_top(), rect.right_center(), rect.center_bottom(),
+                          rect.left_center(), rect.center()] {
+                    painter.line_segment([c + egui::vec2(-4.0, -4.0), c + egui::vec2(4.0, 4.0)],
+                                         egui::Stroke::new(1.2, ink));
+                    painter.line_segment([c + egui::vec2(-4.0, 4.0), c + egui::vec2(4.0, -4.0)],
+                                         egui::Stroke::new(1.2, ink));
+                }
             }
         }
         // Text editing overlay
@@ -532,29 +578,46 @@ impl DiagramApp {
             if let Some(pos) = pointer {
                 let doc_pos = to_doc(pos);
                 if let Some(id) = self.hit_test(doc_pos) {
-                    self.selected = Some(id.clone());
+                    self.selection = vec![id.clone()];
                     self.editing = Some(id);
                 }
             }
         } else if response.drag_started() {
             if let Some(pos) = pointer {
                 let doc_pos = to_doc(pos);
-                if let Some(sel) = &self.selected {
-                    if let Some(shape) = self.doc.page().shapes.iter().find(|s| &s.id == sel) {
+                if self.selection.len() == 1 {
+                    let sel = self.selection[0].clone();
+                    if let Some(shape) = self.doc.page().shapes.iter().find(|s| s.id == sel) {
                         let handle = egui::Rect::from_center_size(
                             shape_screen_rect(shape, origin, self.zoom).max, egui::vec2(12.0, 12.0));
                         if handle.contains(pos) {
-                            self.resizing = Some(sel.clone());
+                            self.resizing = Some(sel);
                             return;
                         }
                     }
                 }
                 if let Some(id) = self.hit_test(doc_pos) {
-                    self.selected = Some(id.clone());
-                    if let Some(shape) = self.doc.page().shapes.iter().find(|s| s.id == id) {
-                        self.drag_offset = doc_pos.to_vec2() - egui::vec2(shape.x, shape.y);
+                    let shift = ui.ctx().input(|i| i.modifiers.shift);
+                    if !self.selection.contains(&id) && !shift {
+                        self.selection = vec![id.clone()];
                     }
-                    self.drag_shape = Some(id);
+                    // Drag set: the selection plus any grouped shapes.
+                    let page = self.doc.page();
+                    let group_ids: Vec<String> = page.shapes.iter()
+                        .filter(|s| {
+                            let g = &s.group_id;
+                            !g.is_empty() && page.shapes.iter().any(|t|
+                                t.id == id && &t.group_id == g)
+                        })
+                        .map(|s| s.id.clone()).collect();
+                    let mut ids = self.selection.clone();
+                    for g in group_ids {
+                        if !ids.contains(&g) { ids.push(g); }
+                    }
+                    let starts: Vec<(String, f32, f32)> = page.shapes.iter()
+                        .filter(|s| ids.contains(&s.id))
+                        .map(|s| (s.id.clone(), s.x, s.y)).collect();
+                    self.drag_map = Some((doc_pos, starts));
                 }
             }
         }
@@ -565,12 +628,15 @@ impl DiagramApp {
                     s.width = (s.width + delta.x / self.zoom).max(12.0);
                     s.height = (s.height + delta.y / self.zoom).max(9.0);
                 }
-            } else if let Some(id) = self.drag_shape.clone() {
+            } else if let Some((start_pos, starts)) = self.drag_map.clone() {
                 if let Some(pos) = pointer {
                     let doc_pos = to_doc(pos);
-                    if let Some(s) = self.doc.page_mut().shapes.iter_mut().find(|s| s.id == id) {
-                        s.x = doc_pos.x - self.drag_offset.x;
-                        s.y = doc_pos.y - self.drag_offset.y;
+                    let delta = doc_pos - start_pos;
+                    for (id, x, y) in &starts {
+                        if let Some(s) = self.doc.page_mut().shapes.iter_mut().find(|s| &s.id == id) {
+                            s.x = x + delta.x;
+                            s.y = y + delta.y;
+                        }
                     }
                 }
             } else {
@@ -578,7 +644,7 @@ impl DiagramApp {
             }
         }
         if response.drag_stopped() {
-            self.drag_shape = None;
+            self.drag_map = None;
             self.resizing = None;
         }
         if response.clicked() {
@@ -587,6 +653,27 @@ impl DiagramApp {
                 if let Some(master) = self.placing.clone() {
                     self.place_master(&master, doc_pos);
                     self.placing = None;
+                } else if self.format_armed {
+                    if let Some(id) = self.hit_test(doc_pos) {
+                        if let Some(style) = self.format_style.clone() {
+                            if let Some(s) = self.doc.page_mut().shapes.iter_mut().find(|s| s.id == id) {
+                                apply_style(s, &style);
+                            }
+                            self.status = "Format applied.".into();
+                        }
+                    }
+                    self.format_armed = false;
+                } else if self.tool == Tool::Text {
+                    let mut shape = Shape::new(next_id("shape"), "text",
+                                               doc_pos.x - 70.0, doc_pos.y - 18.0, 140.0, 36.0);
+                    shape.text = "Text".into();
+                    shape.fill = "none".into();
+                    shape.stroke = "none".into();
+                    let id = shape.id.clone();
+                    self.doc.page_mut().shapes.push(shape);
+                    self.selection = vec![id.clone()];
+                    self.editing = Some(id);
+                    self.tool = Tool::Pointer;
                 } else if self.tool == Tool::Connector {
                     if let Some(id) = self.hit_test(doc_pos) {
                         match &self.connect_from {
@@ -607,7 +694,23 @@ impl DiagramApp {
                         }
                     }
                 } else {
-                    self.selected = self.hit_test(doc_pos);
+                    let shift = ui.ctx().input(|i| i.modifiers.shift);
+                    match self.hit_test(doc_pos) {
+                        Some(id) => {
+                            if shift {
+                                if self.selection.contains(&id) {
+                                    self.selection.retain(|x| x != &id);
+                                } else {
+                                    self.selection.push(id);
+                                }
+                            } else {
+                                self.selection = vec![id];
+                            }
+                        }
+                        None => {
+                            if !shift { self.selection.clear(); }
+                        }
+                    }
                 }
             }
         }
@@ -618,6 +721,20 @@ impl DiagramApp {
         }
         if ui.ctx().input(|i| i.key_pressed(egui::Key::Delete)) && self.editing.is_none() {
             self.delete_selected();
+        }
+        if self.editing.is_none() {
+            let (copy, cut, paste, all) = ui.ctx().input(|i| {
+                (i.modifiers.command && i.key_pressed(egui::Key::C),
+                 i.modifiers.command && i.key_pressed(egui::Key::X),
+                 i.modifiers.command && i.key_pressed(egui::Key::V),
+                 i.modifiers.command && i.key_pressed(egui::Key::A))
+            });
+            if copy { self.copy_selection(false); }
+            if cut { self.copy_selection(true); }
+            if paste { self.paste_clipboard(); }
+            if all {
+                self.selection = self.doc.page().shapes.iter().map(|s| s.id.clone()).collect();
+            }
         }
         if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
             self.placing = None;
@@ -648,36 +765,88 @@ impl DiagramApp {
             shape.extras = serde_json::json!({ "svg": master.svg });
         }
         self.doc.page_mut().shapes.push(shape.clone());
-        self.selected = Some(shape.id);
+        self.selection = vec![shape.id.clone()];
         self.status = format!("Placed {}.", master.name);
     }
 
     fn delete_selected(&mut self) {
-        let Some(sel) = self.selected.take() else { return };
+        if self.selection.is_empty() { return; }
+        let doomed = self.selection.clone();
         let page = self.doc.page_mut();
-        page.shapes.retain(|s| s.id != sel);
-        page.connectors.retain(|c| c.source_id != sel && c.target_id != sel);
+        page.shapes.retain(|s| !doomed.contains(&s.id));
+        page.connectors.retain(|c| !doomed.contains(&c.source_id) && !doomed.contains(&c.target_id));
+        self.selection.clear();
         self.status = "Deleted.".into();
     }
 
-    fn duplicate_selected(&mut self) {
-        let Some(sel) = &self.selected else { return };
-        if let Some(shape) = self.doc.page().shapes.iter().find(|s| &s.id == sel).cloned() {
+    fn copy_selection(&mut self, cut: bool) {
+        let ids = self.selection.clone();
+        self.clipboard = self.doc.page().shapes.iter()
+            .filter(|s| ids.contains(&s.id)).cloned().collect();
+        self.status = format!("{} {} shape(s).", if cut { "Cut" } else { "Copied" },
+                              self.clipboard.len());
+        if cut { self.delete_selected(); }
+    }
+
+    fn paste_clipboard(&mut self) {
+        if self.clipboard.is_empty() { return; }
+        let mut new_ids = Vec::new();
+        let mut id_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        for shape in self.clipboard.clone() {
+            let orig_id = shape.id.clone();
             let mut copy = shape;
             copy.id = next_id("shape");
             copy.x += 24.0;
             copy.y += 24.0;
-            self.doc.page_mut().shapes.push(copy.clone());
-            self.selected = Some(copy.id);
+            id_map.insert(orig_id, copy.id.clone());
+            new_ids.push(copy.id.clone());
+            self.doc.page_mut().shapes.push(copy);
         }
+        self.selection = new_ids;
+        self.status = "Pasted.".into();
+    }
+
+    fn duplicate_selected(&mut self) {
+        self.copy_selection(false);
+        self.paste_clipboard();
     }
 
     fn reorder_selected(&mut self, to_front: bool) {
-        let Some(sel) = &self.selected else { return };
+        self.reorder_step(to_front, false);
+    }
+
+    fn reorder_step(&mut self, to_front: bool, single_step: bool) {
+        if self.selection.is_empty() { return; }
+        let ids = self.selection.clone();
         let page = self.doc.page_mut();
-        if let Some(i) = page.shapes.iter().position(|s| &s.id == sel) {
-            let shape = page.shapes.remove(i);
-            if to_front { page.shapes.push(shape); } else { page.shapes.insert(0, shape); }
+        if single_step {
+            let indices: Vec<usize> = page.shapes.iter().enumerate()
+                .filter(|(_, s)| ids.contains(&s.id)).map(|(i, _)| i).collect();
+            if to_front {
+                for &i in indices.iter().rev() {
+                    if i + 1 < page.shapes.len() && !ids.contains(&page.shapes[i + 1].id) {
+                        page.shapes.swap(i, i + 1);
+                    }
+                }
+            } else {
+                for &i in indices.iter() {
+                    if i > 0 && !ids.contains(&page.shapes[i - 1].id) {
+                        page.shapes.swap(i, i - 1);
+                    }
+                }
+            }
+        } else {
+            let (mut chosen, mut rest): (Vec<Shape>, Vec<Shape>) = (Vec::new(), Vec::new());
+            for shape in page.shapes.drain(..) {
+                if ids.contains(&shape.id) { chosen.push(shape); } else { rest.push(shape); }
+            }
+            if to_front {
+                rest.extend(chosen);
+                page.shapes = rest;
+            } else {
+                chosen.extend(rest);
+                page.shapes = chosen;
+            }
         }
     }
 
@@ -695,7 +864,7 @@ impl DiagramApp {
                             }
                         }
                         self.doc = doc;
-                        self.selected = None;
+                        self.selection.clear();
                         self.report = report;
                         self.report_open = true;
                         self.ai_open = false;
@@ -769,7 +938,7 @@ impl DiagramApp {
                                 }
                             }
                             self.doc = doc;
-                            self.selected = None;
+                            self.selection.clear();
                             self.report = report;
                             self.report_open = true;
                             self.import_open = false;
@@ -791,6 +960,26 @@ impl DiagramApp {
                 ui.label("Select all and copy, or save via File → Export SVG for graphics.");
             });
             self.export_open = open;
+        }
+        if self.find_open {
+            let mut open = self.find_open;
+            egui::Window::new("Find and Replace").open(&mut open).show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Find:");
+                    ui.text_edit_singleline(&mut self.find_text);
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Replace:");
+                    ui.text_edit_singleline(&mut self.replace_text);
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Find Next").clicked() { self.find_next(); }
+                    if ui.button("Replace All").clicked() { self.replace_all(); }
+                    if ui.button("Close").clicked() { self.find_open = false; }
+                });
+                ui.label(&self.status);
+            });
+            self.find_open = open;
         }
         if self.report_open {
             let mut open = self.report_open;
@@ -832,6 +1021,10 @@ fn draw_master_icon(painter: &egui::Painter, master: &Master, rect: egui::Rect) 
 }
 
 fn draw_shape(painter: &egui::Painter, shape: &Shape, rect: egui::Rect, _masters: &[Master]) {
+    if ex_bool(shape, "shadow") {
+        painter.rect_filled(rect.translate(egui::vec2(4.0, 5.0)), 4.0,
+                            egui::Color32::from_black_alpha(55));
+    }
     if let Some(art) = shape.svg_art() {
         for s in svg::render_svg(&art, rect) {
             painter.add(s);
@@ -839,31 +1032,45 @@ fn draw_shape(painter: &egui::Painter, shape: &Shape, rect: egui::Rect, _masters
     } else {
         draw_shape_body(painter, shape, rect);
     }
-    // Data-graphics callout (Phase 6 parity): extras["callout"]
     let mut label = shape.text.clone();
     if let Some(callout) = shape.extras.get("callout").and_then(|v| v.as_str()) {
         if !callout.is_empty() {
             label = format!("{label}\n{callout}");
         }
     }
-    if !label.is_empty() && shape.kind != "svg" {
-        draw_centered_text(painter, rect, &label, shape.font_size,
-                           egui::Color32::BLACK);
-    } else if !label.is_empty() {
+    if label.is_empty() {
+        return;
+    }
+    if shape.kind == "svg" {
         // SVG masters: label under the glyph, Visio-style.
-        let under = egui::Rect::from_min_size(
-            egui::pos2(rect.min.x - 12.0, rect.max.y + 1.0),
-            egui::vec2(rect.width() + 24.0, 14.0));
-        draw_centered_text(painter, under, &label, 9.5, egui::Color32::BLACK);
+        painter.text(egui::pos2(rect.center().x, rect.max.y + 8.0),
+                     egui::Align2::CENTER_CENTER, &label,
+                     egui::FontId::proportional(9.5), egui::Color32::BLACK);
+    } else {
+        draw_shape_text(painter, rect, shape, &label);
     }
 }
 
-fn draw_centered_text(painter: &egui::Painter, rect: egui::Rect, text: &str,
-                      size: f32, color: egui::Color32) {
-    let font = egui::FontId::proportional(size);
-    let max_chars = ((rect.width() / (size * 0.52)) as usize).max(1);
+fn draw_shape_text(painter: &egui::Painter, rect: egui::Rect, shape: &Shape, label: &str) {
+    let size = shape.font_size;
+    let font = if ex_str(shape, "font_family") == Some("monospace") {
+        egui::FontId::monospace(size)
+    } else {
+        egui::FontId::proportional(size)
+    };
+    let text_color = color(ex_str(shape, "text_color").unwrap_or("#000000"));
+    if ex_bool(shape, "vertical") {
+        let galley = painter.layout_no_wrap(label.replace('\n', " "), font, text_color);
+        let mut text_shape = egui::epaint::TextShape::new(rect.center(), galley, text_color);
+        text_shape.angle = -std::f32::consts::FRAC_PI_2;
+        painter.add(egui::Shape::Text(text_shape));
+        return;
+    }
+    let indent = ex_f32(shape, "indent", 0.0) * 14.0;
+    let avail = (rect.width() - 10.0 - indent).max(10.0);
+    let max_chars = ((avail / (size * 0.52)) as usize).max(1);
     let mut lines: Vec<String> = Vec::new();
-    for raw in text.lines() {
+    for raw in label.lines() {
         let mut line = String::new();
         for word in raw.split_whitespace() {
             if line.len() + word.len() + 1 > max_chars && !line.is_empty() {
@@ -874,19 +1081,53 @@ fn draw_centered_text(painter: &egui::Painter, rect: egui::Rect, text: &str,
         }
         lines.push(line);
     }
+    if ex_bool(shape, "bullets") {
+        lines = lines.iter().map(|l| format!("\u{2022} {l}")).collect();
+    }
+    if ex_bool(shape, "numbering") {
+        lines = lines.iter().enumerate()
+            .map(|(i, l)| format!("{}. {l}", i + 1)).collect();
+    }
+    let align = ex_str(shape, "align").unwrap_or("center");
     let line_h = size * 1.25;
-    let total = lines.len() as f32 * line_h;
-    let mut y = rect.center().y - total / 2.0 + line_h / 2.0;
+    let mut y = rect.center().y - (lines.len() as f32 * line_h) / 2.0 + line_h / 2.0;
     for line in lines {
-        painter.text(egui::pos2(rect.center().x, y), egui::Align2::CENTER_CENTER,
-                     line, font.clone(), color);
+        let (pos, anchor) = match align {
+            "left" | "justify" => (egui::pos2(rect.min.x + 6.0 + indent, y), egui::Align2::LEFT_CENTER),
+            "right" => (egui::pos2(rect.max.x - 6.0, y), egui::Align2::RIGHT_CENTER),
+            _ => (egui::pos2(rect.center().x + indent / 2.0, y), egui::Align2::CENTER_CENTER),
+        };
+        let drawn = painter.text(pos, anchor, &line, font.clone(), text_color);
+        if ex_bool(shape, "bold") {
+            painter.text(pos + egui::vec2(0.6, 0.0), anchor, &line, font.clone(), text_color);
+        }
+        if ex_bool(shape, "underline") {
+            painter.line_segment(
+                [egui::pos2(drawn.min.x, drawn.max.y - 1.0),
+                 egui::pos2(drawn.max.x, drawn.max.y - 1.0)],
+                egui::Stroke::new(1.0, text_color));
+        }
+        if ex_bool(shape, "strike") {
+            painter.line_segment(
+                [egui::pos2(drawn.min.x, drawn.center().y),
+                 egui::pos2(drawn.max.x, drawn.center().y)],
+                egui::Stroke::new(1.0, text_color));
+        }
         y += line_h;
     }
 }
 
 fn draw_shape_body(painter: &egui::Painter, shape: &Shape, rect: egui::Rect) {
     let fill = color(&shape.fill);
-    let stroke = egui::Stroke::new(shape.line_width, color(&shape.stroke));
+    let stroke = if shape.stroke == "none" {
+        egui::Stroke::NONE
+    } else {
+        egui::Stroke::new(shape.line_width, color(&shape.stroke))
+    };
+    if shape.kind == "line" {
+        painter.line_segment([rect.left_center(), rect.right_center()], stroke);
+        return;
+    }
     let path = |points: Vec<egui::Pos2>| {
         let mut p = egui::epaint::PathShape::closed_line(points, stroke);
         p.fill = fill;
@@ -1108,4 +1349,633 @@ pub fn export_svg(doc: &DiagramDocument) -> String {
     }
     out.push_str("</svg>\n");
     out
+}
+
+// ================================================================ Home tab
+const PALETTE: &[&str] = &[
+    "#000000", "#404040", "#808080", "#bfbfbf", "#ffffff", "#c00000",
+    "#ed7d31", "#ffc000", "#70ad47", "#2e75b6", "#6c8ebf", "#7030a0",
+];
+const FONT_STEPS: &[f32] = &[8.0, 9.0, 10.0, 11.0, 12.0, 14.0, 16.0, 18.0,
+                            20.0, 24.0, 28.0, 32.0, 40.0, 48.0, 60.0, 72.0];
+const BASIC_KINDS: &[&str] = &[
+    "rect", "rounded_rect", "ellipse", "diamond", "triangle", "hexagon",
+    "parallelogram", "terminator", "database", "document", "text", "line",
+];
+
+fn ribbon_group(ui: &mut egui::Ui, caption: &str, add: impl FnOnce(&mut egui::Ui)) {
+    ui.vertical(|ui| {
+        add(ui);
+        ui.label(egui::RichText::new(caption).small().weak());
+    });
+    ui.separator();
+}
+
+fn color_grid(ui: &mut egui::Ui) -> Option<String> {
+    let mut picked = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.set_max_width(150.0);
+        for hexv in PALETTE {
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
+            ui.painter().rect_filled(rect, 2.0, color(hexv));
+            ui.painter().rect_stroke(rect, 2.0, egui::Stroke::new(0.7, egui::Color32::GRAY));
+            if resp.clicked() {
+                picked = Some(hexv.to_string());
+            }
+        }
+    });
+    picked
+}
+
+impl DiagramApp {
+    fn first_selected(&self) -> Option<Shape> {
+        let id = self.selection.first()?;
+        self.doc.page().shapes.iter().find(|s| &s.id == id).cloned()
+    }
+
+    fn each_selected(&mut self, f: impl Fn(&mut Shape)) {
+        let ids = self.selection.clone();
+        for shape in self.doc.page_mut().shapes.iter_mut() {
+            if ids.contains(&shape.id) {
+                f(shape);
+            }
+        }
+    }
+
+    fn home_ribbon(&mut self, ui: &mut egui::Ui) {
+        let first = self.first_selected();
+        let first_style = first.as_ref().map(style_of);
+        let has_sel = !self.selection.is_empty();
+
+        // ------------------------------------------------ Clipboard
+        ribbon_group(ui, "Clipboard", |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    if ui.button("📋\nPaste").clicked() { self.paste_clipboard(); }
+                });
+                ui.vertical(|ui| {
+                    if ui.button("✂ Cut").clicked() { self.copy_selection(true); }
+                    if ui.button("⧉ Copy").clicked() { self.copy_selection(false); }
+                    let armed = self.format_armed;
+                    if ui.selectable_label(armed, "🖌 Format Painter").clicked() {
+                        if armed {
+                            self.format_armed = false;
+                        } else if let Some(style) = &first_style {
+                            self.format_style = Some(style.clone());
+                            self.format_armed = true;
+                            self.status = "Format Painter: click a shape to apply the style.".into();
+                        }
+                    }
+                });
+            });
+        });
+
+        // ------------------------------------------------ Font
+        ribbon_group(ui, "Font", |ui| {
+            ui.horizontal(|ui| {
+                let family = first_style.as_ref().map(|s| s.font_family.clone())
+                    .unwrap_or_else(|| "proportional".into());
+                let mut fam = family.clone();
+                egui::ComboBox::from_id_salt("font_family").width(105.0)
+                    .selected_text(match fam.as_str() { "monospace" => "Monospace", _ => "Proportional" })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut fam, "proportional".to_string(), "Proportional");
+                        ui.selectable_value(&mut fam, "monospace".to_string(), "Monospace");
+                    });
+                if fam != family {
+                    self.each_selected(|s| set_ex(s, "font_family", serde_json::json!(fam)));
+                }
+                let size = first.as_ref().map(|s| s.font_size).unwrap_or(11.0);
+                let mut size_text = format!("{size:.0}pt");
+                egui::ComboBox::from_id_salt("font_size").width(58.0)
+                    .selected_text(size_text.clone())
+                    .show_ui(ui, |ui| {
+                        for step in FONT_STEPS {
+                            ui.selectable_value(&mut size_text, format!("{step:.0}pt"),
+                                                format!("{step:.0}pt"));
+                        }
+                    });
+                let parsed: f32 = size_text.trim_end_matches("pt").parse().unwrap_or(size);
+                if (parsed - size).abs() > 0.01 && has_sel {
+                    self.each_selected(|s| s.font_size = parsed);
+                }
+                if ui.button("A▲").on_hover_text("Increase Font Size").clicked() {
+                    let next = FONT_STEPS.iter().copied().find(|v| *v > size).unwrap_or(72.0);
+                    self.each_selected(|s| s.font_size = next);
+                }
+                if ui.button("A▼").on_hover_text("Decrease Font Size").clicked() {
+                    let next = FONT_STEPS.iter().copied().rev().find(|v| *v < size).unwrap_or(8.0);
+                    self.each_selected(|s| s.font_size = next);
+                }
+            });
+            ui.horizontal(|ui| {
+                let st = first_style.clone().unwrap_or(StyleAttrs {
+                    fill: String::new(), stroke: String::new(), line_width: 1.5,
+                    font_size: 11.0, text_color: "#000000".into(),
+                    font_family: "proportional".into(), bold: false, italic: false,
+                    underline: false, strike: false,
+                });
+                if ui.selectable_label(st.bold, egui::RichText::new("B").strong()).clicked() {
+                    let v = !st.bold;
+                    self.each_selected(|s| set_ex(s, "bold", serde_json::json!(v)));
+                }
+                if ui.selectable_label(st.italic, egui::RichText::new("I").italics()).clicked() {
+                    let v = !st.italic;
+                    self.each_selected(|s| set_ex(s, "italic", serde_json::json!(v)));
+                }
+                if ui.selectable_label(st.underline, egui::RichText::new("U").underline()).clicked() {
+                    let v = !st.underline;
+                    self.each_selected(|s| set_ex(s, "underline", serde_json::json!(v)));
+                }
+                if ui.selectable_label(st.strike, egui::RichText::new("ab").strikethrough()).clicked() {
+                    let v = !st.strike;
+                    self.each_selected(|s| set_ex(s, "strike", serde_json::json!(v)));
+                }
+                ui.menu_button("Aa ▾", |ui| {
+                    for (label, mode) in [("UPPERCASE", "upper"), ("lowercase", "lower"),
+                                          ("Capitalize Each Word", "title"),
+                                          ("Sentence case", "sentence")] {
+                        if ui.button(label).clicked() {
+                            self.each_selected(|s| {
+                                s.text = match mode {
+                                    "upper" => s.text.to_uppercase(),
+                                    "lower" => s.text.to_lowercase(),
+                                    "title" => s.text.split_whitespace()
+                                        .map(|w| {
+                                            let mut chars = w.chars();
+                                            match chars.next() {
+                                                Some(c) => c.to_uppercase().collect::<String>()
+                                                    + &chars.as_str().to_lowercase(),
+                                                None => String::new(),
+                                            }
+                                        })
+                                        .collect::<Vec<_>>().join(" "),
+                                    _ => {
+                                        let lower = s.text.to_lowercase();
+                                        let mut chars = lower.chars();
+                                        match chars.next() {
+                                            Some(c) => c.to_uppercase().collect::<String>()
+                                                + chars.as_str(),
+                                            None => lower,
+                                        }
+                                    }
+                                };
+                            });
+                            ui.close_menu();
+                        }
+                    }
+                });
+                let mut text_color = color(&st.text_color);
+                if ui.color_edit_button_srgba(&mut text_color).changed() {
+                    let value = hex(text_color);
+                    self.each_selected(|s| set_ex(s, "text_color", serde_json::json!(value)));
+                }
+                ui.label("Font Color");
+            });
+        });
+
+        // ------------------------------------------------ Paragraph
+        ribbon_group(ui, "Paragraph", |ui| {
+            let align = first.as_ref()
+                .and_then(|s| ex_str(s, "align").map(|v| v.to_string()))
+                .unwrap_or_else(|| "center".into());
+            let bullets = first.as_ref().map(|s| ex_bool(s, "bullets")).unwrap_or(false);
+            let numbering = first.as_ref().map(|s| ex_bool(s, "numbering")).unwrap_or(false);
+            let vertical = first.as_ref().map(|s| ex_bool(s, "vertical")).unwrap_or(false);
+            ui.horizontal(|ui| {
+                for (icon, mode) in [("⇤", "left"), ("↔", "center"), ("⇥", "right"), ("☰", "justify")] {
+                    if ui.selectable_label(align == mode, icon)
+                        .on_hover_text(format!("Align {mode}")).clicked() {
+                        self.each_selected(|s| set_ex(s, "align", serde_json::json!(mode)));
+                    }
+                }
+                ui.separator();
+                if ui.selectable_label(bullets, "•≣").on_hover_text("Bullets").clicked() {
+                    let v = !bullets;
+                    self.each_selected(|s| {
+                        set_ex(s, "bullets", serde_json::json!(v));
+                        if v { set_ex(s, "numbering", serde_json::json!(false)); }
+                    });
+                }
+                if ui.selectable_label(numbering, "1.≣").on_hover_text("Numbering").clicked() {
+                    let v = !numbering;
+                    self.each_selected(|s| {
+                        set_ex(s, "numbering", serde_json::json!(v));
+                        if v { set_ex(s, "bullets", serde_json::json!(false)); }
+                    });
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui.button("→|").on_hover_text("Increase Indent").clicked() {
+                    self.each_selected(|s| {
+                        let v = (ex_f32(s, "indent", 0.0) + 1.0).min(5.0);
+                        set_ex(s, "indent", serde_json::json!(v));
+                    });
+                }
+                if ui.button("|←").on_hover_text("Decrease Indent").clicked() {
+                    self.each_selected(|s| {
+                        let v = (ex_f32(s, "indent", 0.0) - 1.0).max(0.0);
+                        set_ex(s, "indent", serde_json::json!(v));
+                    });
+                }
+                ui.separator();
+                if ui.selectable_label(vertical, "↕ Text Direction")
+                    .on_hover_text("Toggle vertical text").clicked() {
+                    let v = !vertical;
+                    self.each_selected(|s| set_ex(s, "vertical", serde_json::json!(v)));
+                }
+            });
+        });
+
+        // ------------------------------------------------ Tools
+        ribbon_group(ui, "Tools", |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    if ui.selectable_label(self.tool == Tool::Pointer, "➤ Pointer Tool").clicked() {
+                        self.tool = Tool::Pointer;
+                        self.connect_from = None;
+                    }
+                    if ui.selectable_label(self.tool == Tool::Connector, "⌁ Connector").clicked() {
+                        self.tool = Tool::Connector;
+                    }
+                    if ui.selectable_label(self.tool == Tool::Text, "A Text").clicked() {
+                        self.tool = Tool::Text;
+                    }
+                });
+                ui.vertical(|ui| {
+                    ui.menu_button("▭ Shape ▾", |ui| {
+                        for (name, kind, w, h) in [("Rectangle", "rect", 120.0, 60.0),
+                                                   ("Ellipse", "ellipse", 110.0, 70.0),
+                                                   ("Line", "line", 130.0, 24.0)] {
+                            if ui.button(name).clicked() {
+                                self.placing = Some(Master {
+                                    id: format!("quick-{kind}"), name: name.into(),
+                                    category: String::new(), kind: kind.into(),
+                                    width: w, height: h,
+                                    fill: if kind == "line" { "none".into() } else { self.default_fill.clone() },
+                                    stroke: self.default_stroke.clone(), svg: String::new(),
+                                });
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                    if ui.selectable_label(self.show_conn_points, "✕ Connection Points").clicked() {
+                        self.show_conn_points = !self.show_conn_points;
+                    }
+                    let mut style = self.pending_connector_style.clone();
+                    egui::ComboBox::from_id_salt("connstyle2").width(95.0)
+                        .selected_text(style.clone())
+                        .show_ui(ui, |ui| {
+                            for s in ["straight", "right_angle", "curved"] {
+                                ui.selectable_value(&mut style, s.to_string(), s);
+                            }
+                        });
+                    self.pending_connector_style = style;
+                });
+            });
+        });
+
+        // ------------------------------------------------ Shape Styles
+        ribbon_group(ui, "Shape Styles", |ui| {
+            ui.horizontal(|ui| {
+                ui.menu_button("🖌\nQuick Styles ▾", |ui| {
+                    for (name, fill, stroke, lw, tc) in [
+                        ("Blue", "#dae8fc", "#6c8ebf", 1.5, "#000000"),
+                        ("Green", "#d5e8d4", "#82b366", 1.5, "#000000"),
+                        ("Orange", "#ffe6cc", "#d79b00", 1.5, "#000000"),
+                        ("Purple", "#e1d5e7", "#9673a6", 1.5, "#000000"),
+                        ("Dark Blue", "#2b5797", "#1e3f6e", 1.5, "#ffffff"),
+                        ("Black & White", "#ffffff", "#000000", 1.5, "#000000"),
+                        ("Grey", "#f5f5f5", "#666666", 1.5, "#000000"),
+                        ("No Fill", "none", "#666666", 1.5, "#000000"),
+                    ] {
+                        if ui.button(name).clicked() {
+                            let style = StyleAttrs {
+                                fill: fill.into(), stroke: stroke.into(), line_width: lw,
+                                font_size: first.as_ref().map(|s| s.font_size).unwrap_or(11.0),
+                                text_color: tc.into(),
+                                font_family: "proportional".into(),
+                                bold: false, italic: false, underline: false, strike: false,
+                            };
+                            self.each_selected(|s| apply_style(s, &style));
+                            ui.close_menu();
+                        }
+                    }
+                });
+                ui.vertical(|ui| {
+                    ui.menu_button("Fill ▾", |ui| {
+                        if let Some(picked) = color_grid(ui) {
+                            self.each_selected(|s| s.fill = picked.clone());
+                            ui.close_menu();
+                        }
+                        if ui.button("No Fill").clicked() {
+                            self.each_selected(|s| s.fill = "none".into());
+                            ui.close_menu();
+                        }
+                    });
+                    ui.menu_button("Line ▾", |ui| {
+                        if let Some(picked) = color_grid(ui) {
+                            self.each_selected(|s| s.stroke = picked.clone());
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        for w in [0.5, 1.0, 1.5, 2.5, 4.0] {
+                            if ui.button(format!("{w} pt")).clicked() {
+                                self.each_selected(|s| s.line_width = w);
+                                ui.close_menu();
+                            }
+                        }
+                        if ui.button("No Line").clicked() {
+                            self.each_selected(|s| s.stroke = "none".into());
+                            ui.close_menu();
+                        }
+                    });
+                    ui.menu_button("Effects ▾", |ui| {
+                        let shadow = first.as_ref().map(|s| ex_bool(s, "shadow")).unwrap_or(false);
+                        let mut value = shadow;
+                        if ui.checkbox(&mut value, "Shadow").changed() {
+                            self.each_selected(|s| set_ex(s, "shadow", serde_json::json!(value)));
+                        }
+                        if ui.button("No Effects").clicked() {
+                            self.each_selected(|s| set_ex(s, "shadow", serde_json::json!(false)));
+                            ui.close_menu();
+                        }
+                    });
+                });
+            });
+        });
+
+        // ------------------------------------------------ Arrange
+        ribbon_group(ui, "Arrange", |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.menu_button("Align ▾", |ui| {
+                        for (label, mode) in [("Align Left", "left"), ("Align Center", "center"),
+                                              ("Align Right", "right"), ("Align Top", "top"),
+                                              ("Align Middle", "middle"), ("Align Bottom", "bottom")] {
+                            if ui.button(label).clicked() {
+                                self.align_selection(mode);
+                                ui.close_menu();
+                            }
+                        }
+                        ui.separator();
+                        if ui.button("Distribute Horizontally").clicked() {
+                            self.distribute(true);
+                            ui.close_menu();
+                        }
+                        if ui.button("Distribute Vertically").clicked() {
+                            self.distribute(false);
+                            ui.close_menu();
+                        }
+                    });
+                    ui.menu_button("Position ▾", |ui| {
+                        if ui.button("Flip Horizontal").clicked() {
+                            self.each_selected(|s| s.flip_h = !s.flip_h);
+                            ui.close_menu();
+                        }
+                        if ui.button("Flip Vertical").clicked() {
+                            self.each_selected(|s| s.flip_v = !s.flip_v);
+                            ui.close_menu();
+                        }
+                        if ui.button("Rotate Right 90°").clicked() {
+                            self.each_selected(|s| s.rotation = (s.rotation + 90.0) % 360.0);
+                            ui.close_menu();
+                        }
+                        if ui.button("Rotate Left 90°").clicked() {
+                            self.each_selected(|s| s.rotation = (s.rotation + 270.0) % 360.0);
+                            ui.close_menu();
+                        }
+                    });
+                });
+                ui.vertical(|ui| {
+                    ui.menu_button("Bring to Front ▾", |ui| {
+                        if ui.button("Bring to Front").clicked() {
+                            self.reorder_selected(true);
+                            ui.close_menu();
+                        }
+                        if ui.button("Bring Forward").clicked() {
+                            self.reorder_step(true, true);
+                            ui.close_menu();
+                        }
+                    });
+                    ui.menu_button("Send to Back ▾", |ui| {
+                        if ui.button("Send to Back").clicked() {
+                            self.reorder_selected(false);
+                            ui.close_menu();
+                        }
+                        if ui.button("Send Backward").clicked() {
+                            self.reorder_step(false, true);
+                            ui.close_menu();
+                        }
+                    });
+                    ui.menu_button("Group ▾", |ui| {
+                        if ui.button("Group").clicked() {
+                            self.group_selection(true);
+                            ui.close_menu();
+                        }
+                        if ui.button("Ungroup").clicked() {
+                            self.group_selection(false);
+                            ui.close_menu();
+                        }
+                    });
+                });
+            });
+        });
+
+        // ------------------------------------------------ Editing
+        ribbon_group(ui, "Editing", |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.menu_button("Change Shape ▾", |ui| {
+                        for kind in BASIC_KINDS {
+                            if ui.button(*kind).clicked() {
+                                self.each_selected(|s| s.kind = kind.to_string());
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                    if ui.button("🔍 Find…").clicked() {
+                        self.find_open = true;
+                    }
+                });
+                ui.vertical(|ui| {
+                    ui.menu_button("Layers ▾", |ui| {
+                        let layers = self.doc.page().layers.clone();
+                        for layer in &layers {
+                            let mut visible = layer.visible;
+                            if ui.checkbox(&mut visible, &layer.name).changed() {
+                                if let Some(l) = self.doc.page_mut().layers.iter_mut()
+                                    .find(|l| l.name == layer.name) {
+                                    l.visible = visible;
+                                }
+                            }
+                        }
+                        ui.separator();
+                        ui.menu_button("Move Selection to Layer", |ui| {
+                            for layer in &layers {
+                                if ui.button(&layer.name).clicked() {
+                                    let name = layer.name.clone();
+                                    self.each_selected(|s| s.layer = name.clone());
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                        if ui.button("＋ New Layer").clicked() {
+                            let n = self.doc.page().layers.len() + 1;
+                            self.doc.page_mut().layers.push(model::Layer {
+                                name: format!("Layer {n}"), visible: true, locked: false });
+                            ui.close_menu();
+                        }
+                    });
+                    ui.menu_button("Select ▾", |ui| {
+                        if ui.button("Select All").clicked() {
+                            self.selection = self.doc.page().shapes.iter()
+                                .map(|s| s.id.clone()).collect();
+                            ui.close_menu();
+                        }
+                        if ui.button("Select None").clicked() {
+                            self.selection.clear();
+                            ui.close_menu();
+                        }
+                        if ui.button("Invert Selection").clicked() {
+                            let current = self.selection.clone();
+                            self.selection = self.doc.page().shapes.iter()
+                                .filter(|s| !current.contains(&s.id))
+                                .map(|s| s.id.clone()).collect();
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        ui.menu_button("Select by Type", |ui| {
+                            let mut kinds: Vec<String> = Vec::new();
+                            for s in &self.doc.page().shapes {
+                                if !kinds.contains(&s.kind) { kinds.push(s.kind.clone()); }
+                            }
+                            for kind in kinds {
+                                if ui.button(&kind).clicked() {
+                                    self.selection = self.doc.page().shapes.iter()
+                                        .filter(|s| s.kind == kind)
+                                        .map(|s| s.id.clone()).collect();
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                    });
+                });
+            });
+        });
+    }
+
+    // ------------------------------------------------ Home operations
+    fn align_selection(&mut self, mode: &str) {
+        if self.selection.len() < 2 { return; }
+        let ids = self.selection.clone();
+        let page = self.doc.page_mut();
+        let chosen: Vec<&Shape> = page.shapes.iter().filter(|s| ids.contains(&s.id)).collect();
+        let min_x = chosen.iter().map(|s| s.x).fold(f32::INFINITY, f32::min);
+        let max_x = chosen.iter().map(|s| s.x + s.width).fold(f32::NEG_INFINITY, f32::max);
+        let min_y = chosen.iter().map(|s| s.y).fold(f32::INFINITY, f32::min);
+        let max_y = chosen.iter().map(|s| s.y + s.height).fold(f32::NEG_INFINITY, f32::max);
+        for shape in page.shapes.iter_mut().filter(|s| ids.contains(&s.id)) {
+            match mode {
+                "left" => shape.x = min_x,
+                "center" => shape.x = (min_x + max_x) / 2.0 - shape.width / 2.0,
+                "right" => shape.x = max_x - shape.width,
+                "top" => shape.y = min_y,
+                "middle" => shape.y = (min_y + max_y) / 2.0 - shape.height / 2.0,
+                "bottom" => shape.y = max_y - shape.height,
+                _ => {}
+            }
+        }
+        self.status = format!("Aligned ({mode}).");
+    }
+
+    fn distribute(&mut self, horizontal: bool) {
+        if self.selection.len() < 3 { return; }
+        let ids = self.selection.clone();
+        let page = self.doc.page_mut();
+        let mut chosen: Vec<&mut Shape> = page.shapes.iter_mut()
+            .filter(|s| ids.contains(&s.id)).collect();
+        chosen.sort_by(|a, b| {
+            let (ka, kb) = if horizontal { (a.x, b.x) } else { (a.y, b.y) };
+            ka.partial_cmp(&kb).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let n = chosen.len();
+        let (start, end, sizes): (f32, f32, f32) = if horizontal {
+            (chosen[0].x,
+             chosen[n - 1].x + chosen[n - 1].width,
+             chosen.iter().map(|s| s.width).sum())
+        } else {
+            (chosen[0].y,
+             chosen[n - 1].y + chosen[n - 1].height,
+             chosen.iter().map(|s| s.height).sum())
+        };
+        let gap = (end - start - sizes) / (n - 1) as f32;
+        let mut cursor = start;
+        for shape in chosen {
+            if horizontal {
+                shape.x = cursor;
+                cursor += shape.width + gap;
+            } else {
+                shape.y = cursor;
+                cursor += shape.height + gap;
+            }
+        }
+        self.status = "Distributed.".into();
+    }
+
+    fn group_selection(&mut self, group: bool) {
+        if group {
+            if self.selection.len() < 2 {
+                self.status = "Select at least two shapes to group.".into();
+                return;
+            }
+            let gid = next_id("group");
+            self.each_selected(|s| s.group_id = gid.clone());
+            self.status = "Grouped.".into();
+        } else {
+            // Ungroup: clear the group of every selected shape and its mates.
+            let ids = self.selection.clone();
+            let groups: Vec<String> = self.doc.page().shapes.iter()
+                .filter(|s| ids.contains(&s.id) && !s.group_id.is_empty())
+                .map(|s| s.group_id.clone()).collect();
+            for shape in self.doc.page_mut().shapes.iter_mut() {
+                if groups.contains(&shape.group_id) {
+                    shape.group_id = String::new();
+                }
+            }
+            self.status = "Ungrouped.".into();
+        }
+    }
+
+    fn find_next(&mut self) {
+        let needle = self.find_text.to_lowercase();
+        if needle.is_empty() { return; }
+        self.find_hits = self.doc.page().shapes.iter()
+            .filter(|s| s.text.to_lowercase().contains(&needle)
+                    || s.name.to_lowercase().contains(&needle))
+            .map(|s| s.id.clone()).collect();
+        if self.find_hits.is_empty() {
+            self.status = format!("No matches for '{}'.", self.find_text);
+            return;
+        }
+        self.find_idx = (self.find_idx + 1) % self.find_hits.len();
+        let id = self.find_hits[self.find_idx].clone();
+        self.selection = vec![id];
+        self.status = format!("Match {} of {} for '{}'.",
+                              self.find_idx + 1, self.find_hits.len(), self.find_text);
+    }
+
+    fn replace_all(&mut self) {
+        if self.find_text.is_empty() { return; }
+        let needle = self.find_text.clone();
+        let replacement = self.replace_text.clone();
+        let mut count = 0;
+        for shape in self.doc.page_mut().shapes.iter_mut() {
+            if shape.text.contains(&needle) {
+                shape.text = shape.text.replace(&needle, &replacement);
+                count += 1;
+            }
+        }
+        self.status = format!("Replaced in {count} shape(s).");
+    }
 }

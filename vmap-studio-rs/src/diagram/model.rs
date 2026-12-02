@@ -211,8 +211,11 @@ impl DiagramDocument {
     }
 }
 
-/// Parse a "#rrggbb" colour (falls back to grey).
+/// Parse a "#rrggbb" colour (falls back to grey). "none" is transparent.
 pub fn color(hex: &str) -> egui::Color32 {
+    if hex.eq_ignore_ascii_case("none") {
+        return egui::Color32::TRANSPARENT;
+    }
     let h = hex.trim_start_matches('#');
     if h.len() == 6 {
         if let (Ok(r), Ok(g), Ok(b)) = (
