@@ -285,6 +285,8 @@ impl DiagramApp {
                         Some((svg, w, h, count)) => {
                             self.backstage = None;
                             self.insert_svg_shape("CAD Drawing", svg, w, h, false, &name);
+                            self.zoom = 0.0;
+                            self.pan = egui::Vec2::ZERO;
                             self.status = format!("CAD drawing imported ({count} entities from DXF).");
                             return;
                         }
@@ -372,12 +374,26 @@ impl DiagramApp {
                     }
                 }
                 if !inserted_ids.is_empty() { self.selection = inserted_ids; }
+                // Imported pages: select everything on the page we land on.
+                if self.selection.is_empty() {
+                    self.selection = self.doc.page().shapes.iter()
+                        .map(|s| s.id.clone()).collect();
+                }
+                // Show the imported content: fit the whole page to the
+                // canvas (zoom <= 0 is the fit sentinel) and reset pan.
+                self.zoom = 0.0;
+                self.pan = egui::Vec2::ZERO;
                 self.report = outcome.report;
                 self.report_open = !self.report.is_empty();
                 self.status = self.report.first().cloned()
                     .unwrap_or_else(|| "Import complete.".into());
             }
             Err(e) => {
+                // Never fail silently in the status bar: close the
+                // backstage and show the error in the report window.
+                self.backstage = None;
+                self.report = vec![format!("Import failed: {e}")];
+                self.report_open = true;
                 self.status = format!("Import failed: {e}");
             }
         }
