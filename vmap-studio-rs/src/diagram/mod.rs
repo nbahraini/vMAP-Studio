@@ -103,6 +103,19 @@ pub struct DgConfig {
     icon: String,
 }
 
+pub struct Issue {
+    pub page: usize,
+    pub shape_id: String,
+    pub rule: String,
+    pub message: String,
+}
+
+impl Issue {
+    fn key(&self) -> String {
+        format!("{}|{}|{}|{}", self.rule, self.page, self.shape_id, self.message)
+    }
+}
+
 pub struct DiagramApp {
     pub doc: DiagramDocument,
     masters: Vec<Master>,
@@ -185,6 +198,12 @@ pub struct DiagramApp {
     dg_config: Option<DgConfig>,
     sd_new_key: String,
     sd_new_val: String,
+    show_issues: bool,
+    issues: Vec<Issue>,
+    val_text: bool,
+    val_conn: bool,
+    val_dup: bool,
+    val_overlap: bool,
 }
 
 const MASTERS_JSON: &str = include_str!("../../assets/masters.json");
@@ -233,6 +252,8 @@ impl DiagramApp {
             dg_position: "bottom".into(), active_source: None,
             custom_import: None, dg_config: None,
             sd_new_key: String::new(), sd_new_val: String::new(),
+            show_issues: false, issues: Vec::new(),
+            val_text: true, val_conn: true, val_dup: true, val_overlap: true,
         }
     }
 
@@ -546,7 +567,7 @@ impl DiagramApp {
 
     fn ribbon(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            for tab in ["File", "Home", "Insert", "Draw", "Design", "Data", "View"] {
+            for tab in ["File", "Home", "Insert", "Draw", "Design", "Data", "Process", "View"] {
                 if ui.selectable_label(self.ribbon_tab == tab, tab).clicked() {
                     if tab == "File" {
                         self.backstage = Some(BackstageTab::Home);
@@ -1090,6 +1111,84 @@ impl DiagramApp {
                         });
                     });
                 }
+                "Process" => {
+                    ribbon_group(ui, "Subprocess", |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.button("\u{1f5ce}\nCreate New").clicked() {
+                                self.subprocess_create_new();
+                            }
+                            ui.menu_button("\u{1f5ce}\nLink to Existing \u{25be}", |ui| {
+                                let cur = self.doc.current;
+                                let others: Vec<(usize, String)> = self.doc.pages
+                                    .iter().enumerate()
+                                    .filter(|(i, _)| *i != cur)
+                                    .map(|(i, p)| (i, p.name.clone())).collect();
+                                if others.is_empty() {
+                                    ui.label("No other pages yet.");
+                                }
+                                for (idx, name) in others {
+                                    if ui.button(&name).clicked() {
+                                        let at = self.insert_spot();
+                                        self.insert_subprocess_shape(idx, at, 170.0, 70.0);
+                                        self.status = format!(
+                                            "Subprocess shape linked to '{name}'. Double-click it to open the page.");
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
+                            if ui.button("\u{1f5ce}\nCreate from Selection").clicked() {
+                                self.subprocess_create_from_selection();
+                            }
+                        });
+                    });
+                    ribbon_group(ui, "Diagram Validation", |ui| {
+                        ui.horizontal(|ui| {
+                            ui.menu_button("\u{2713}\nCheck Diagram \u{25be}", |ui| {
+                                if ui.button("Check Diagram").clicked() {
+                                    self.check_diagram();
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                ui.label("Rules:");
+                                ui.checkbox(&mut self.val_text, "Shapes without text");
+                                ui.checkbox(&mut self.val_conn, "Unconnected shapes");
+                                ui.checkbox(&mut self.val_dup, "Duplicate text");
+                                ui.checkbox(&mut self.val_overlap, "Overlapping shapes");
+                            });
+                            ui.menu_button("Ignore This Issue \u{25be}", |ui| {
+                                if self.issues.is_empty() {
+                                    ui.label("No issues — run Check Diagram first.");
+                                }
+                                let keys: Vec<(String, String)> = self.issues.iter()
+                                    .take(12)
+                                    .map(|i| (i.key(), i.message.clone())).collect();
+                                for (key, msg) in keys {
+                                    if ui.button(&msg).clicked() {
+                                        self.ignore_issue(&key);
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
+                            ui.checkbox(&mut self.show_issues, "Issues Window");
+                        });
+                    });
+                    ribbon_group(ui, "SharePoint Workflow", |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.button("\u{1f5ce}\nImport").clicked() {
+                                self.workflow_import();
+                            }
+                            if ui.button("\u{1f5ce}\nExport").clicked() {
+                                self.workflow_export();
+                            }
+                            if ui.button("\u{1f5ce}\nStage Outline").clicked() {
+                                self.stage_outline();
+                            }
+                            if ui.button("\u{1f5ce}\nCreate Workflow").clicked() {
+                                self.workflow_create();
+                            }
+                        });
+                    });
+                }
                 "View" => {
                     ui.checkbox(&mut self.show_grid, "Grid");
                     ui.checkbox(&mut self.show_rulers, "Rulers");
@@ -1419,6 +1518,19 @@ impl DiagramApp {
                 }
             }
         }
+        for sh in &page.shapes {
+            if sh.extras.get("subprocess_page").is_some()
+                && !hidden.contains(&sh.layer) {
+                let rect = shape_screen_rect(sh, origin, self.zoom);
+                let bar = egui::Color32::from_rgb(0xBF, 0x8F, 0x00);
+                for bx in [rect.min.x + 9.0 * self.zoom, rect.max.x - 9.0 * self.zoom] {
+                    painter.line_segment(
+                        [egui::pos2(bx, rect.min.y + 3.0),
+                         egui::pos2(bx, rect.max.y - 3.0)],
+                        egui::Stroke::new(1.4, bar));
+                }
+            }
+        }
         if self.show_dg {
             let mut maxima: std::collections::HashMap<String, f32> =
                 std::collections::HashMap::new();
@@ -1614,7 +1726,10 @@ impl DiagramApp {
                     let shape = self.doc.page().shapes.iter().find(|s| s.id == id).cloned();
                     let mut handled = false;
                     if let Some(shape) = shape {
-                        if shape.extras.get("chart").is_some() {
+                        if shape.extras.get("subprocess_page").is_some() {
+                            self.goto_subprocess(&shape);
+                            handled = true;
+                        } else if shape.extras.get("chart").is_some() {
                             self.open_chart_editor(&id);
                             handled = true;
                         } else if let Some(path) = ex_str(&shape, "object_path").map(|v| v.to_string()) {
@@ -2785,6 +2900,360 @@ impl DiagramApp {
         self.status = "All data graphics removed.".into();
     }
 
+    // ------------------------------------------------------------ process tab
+    fn unique_page_name(&self, base: &str) -> String {
+        if !self.doc.pages.iter().any(|p| p.name == base) {
+            return base.to_string();
+        }
+        let mut n = 2;
+        loop {
+            let cand = format!("{base} {n}");
+            if !self.doc.pages.iter().any(|p| p.name == cand) { return cand; }
+            n += 1;
+        }
+    }
+
+    fn insert_subprocess_shape(&mut self, page_idx: usize, at: egui::Pos2,
+                               w: f32, h: f32) {
+        let name = self.doc.pages[page_idx].name.clone();
+        let mut sh = Shape::new(next_id("shape"), "rect",
+                                at.x - w / 2.0, at.y - h / 2.0, w, h);
+        sh.text = name.clone();
+        sh.fill = "#FFF2CC".into();
+        sh.stroke = "#BF8F00".into();
+        set_ex(&mut sh, "subprocess_page",
+               serde_json::json!({"page": page_idx, "name": name}));
+        let id = sh.id.clone();
+        self.doc.page_mut().shapes.push(sh);
+        self.selection = vec![id];
+    }
+
+    fn subprocess_create_new(&mut self) {
+        let name = self.unique_page_name("Subprocess");
+        self.doc.pages.push(model::Page::new(&name));
+        let idx = self.doc.pages.len() - 1;
+        let at = self.insert_spot();
+        self.insert_subprocess_shape(idx, at, 170.0, 70.0);
+        self.status = format!(
+            "New page '{name}' created. Double-click the subprocess shape to open it.");
+    }
+
+    fn subprocess_create_from_selection(&mut self) {
+        let sel: Vec<String> = self.selection.iter()
+            .filter(|id| self.doc.page().shapes.iter()
+                .any(|sh| &sh.id == *id && sh.kind != "connector"))
+            .cloned().collect();
+        if sel.is_empty() {
+            self.status = "Select shape(s) first to create a subprocess from them.".into();
+            return;
+        }
+        let page = self.doc.page();
+        let mut minx = f32::MAX; let mut miny = f32::MAX;
+        let mut maxx = f32::MIN; let mut maxy = f32::MIN;
+        for sh in page.shapes.iter().filter(|sh| sel.contains(&sh.id)) {
+            minx = minx.min(sh.x); miny = miny.min(sh.y);
+            maxx = maxx.max(sh.x + sh.width); maxy = maxy.max(sh.y + sh.height);
+        }
+        let name = self.unique_page_name("Subprocess");
+        let mut new_page = model::Page::new(&name);
+        let cur = self.doc.current;
+        let old = &mut self.doc.pages[cur];
+        let mut kept_shapes = Vec::new();
+        for sh in old.shapes.drain(..) {
+            if sel.contains(&sh.id) { new_page.shapes.push(sh); }
+            else { kept_shapes.push(sh); }
+        }
+        old.shapes = kept_shapes;
+        let mut kept_conns = Vec::new();
+        for c in old.connectors.drain(..) {
+            if sel.contains(&c.source_id) && sel.contains(&c.target_id) {
+                new_page.connectors.push(c);
+            } else {
+                kept_conns.push(c);
+            }
+        }
+        old.connectors = kept_conns;
+        self.doc.pages.push(new_page);
+        let idx = self.doc.pages.len() - 1;
+        let center = egui::pos2((minx + maxx) / 2.0, (miny + maxy) / 2.0);
+        let w = (maxx - minx).max(120.0);
+        let h = (maxy - miny).max(60.0);
+        self.insert_subprocess_shape(idx, center, w, h);
+        self.status = format!(
+            "Moved {} shape(s) to page '{name}'. Double-click the subprocess shape to open it.",
+            sel.len());
+    }
+
+    fn goto_subprocess(&mut self, shape: &Shape) {
+        let Some(info) = shape.extras.get("subprocess_page") else { return };
+        let name = info.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let idx = info.get("page").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let target = if idx < self.doc.pages.len()
+            && self.doc.pages[idx].name == name {
+            Some(idx)
+        } else {
+            self.doc.pages.iter().position(|p| p.name == name)
+        };
+        if let Some(t) = target {
+            self.doc.current = t;
+            self.selection.clear();
+            self.zoom = 0.0;
+            self.status = format!("Opened subprocess page '{name}'.");
+        } else {
+            self.status = format!("Subprocess page '{name}' no longer exists.");
+        }
+    }
+
+    fn ignored_issue_keys(&self) -> std::collections::HashSet<String> {
+        self.doc.data_graphics.get("ignored_issues")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect())
+            .unwrap_or_default()
+    }
+
+    fn ignore_issue(&mut self, key: &str) {
+        let mut root = if self.doc.data_graphics.is_object() {
+            self.doc.data_graphics.clone()
+        } else {
+            serde_json::json!({})
+        };
+        let mut arr: Vec<String> = root.get("ignored_issues")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect())
+            .unwrap_or_default();
+        if !arr.iter().any(|k| k == key) {
+            arr.push(key.to_string());
+        }
+        root["ignored_issues"] = serde_json::json!(arr);
+        self.doc.data_graphics = root;
+        self.issues.retain(|i| i.key() != key);
+        self.status = "Issue ignored.".into();
+    }
+
+    fn check_diagram(&mut self) {
+        let ignored = self.ignored_issue_keys();
+        let mut issues: Vec<Issue> = Vec::new();
+        for (pi, page) in self.doc.pages.iter().enumerate() {
+            if page.shapes.is_empty() {
+                issues.push(Issue { page: pi, shape_id: String::new(),
+                    rule: "empty-page".into(),
+                    message: format!("Page '{}' is empty", page.name) });
+                continue;
+            }
+            let connected: std::collections::HashSet<&str> = page.connectors.iter()
+                .flat_map(|c| [c.source_id.as_str(), c.target_id.as_str()])
+                .collect();
+            let mut seen_text: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            for sh in &page.shapes {
+                let text = sh.text.trim();
+                if self.val_text && !matches!(sh.kind.as_str(),
+                                             "text" | "ink" | "image" | "connector")
+                    && text.is_empty() {
+                    issues.push(Issue { page: pi, shape_id: sh.id.clone(),
+                        rule: "no-text".into(),
+                        message: format!("{} shape has no text",
+                                         if sh.name.is_empty() { sh.kind.clone() } else { sh.name.clone() }) });
+                }
+                if self.val_conn && !page.connectors.is_empty()
+                    && !matches!(sh.kind.as_str(), "text" | "ink" | "image" | "connector")
+                    && !connected.contains(sh.id.as_str()) {
+                    issues.push(Issue { page: pi, shape_id: sh.id.clone(),
+                        rule: "unconnected".into(),
+                        message: format!("'{}' is not connected to anything",
+                                         if text.is_empty() { "Shape" } else { text }) });
+                }
+                if self.val_dup && !text.is_empty() {
+                    if seen_text.contains_key(text) {
+                        issues.push(Issue { page: pi, shape_id: sh.id.clone(),
+                            rule: "duplicate-text".into(),
+                            message: format!("Duplicate text '{text}'") });
+                    } else {
+                        seen_text.insert(text.to_string(), sh.id.clone());
+                    }
+                }
+            }
+            if self.val_overlap {
+                let shapes: Vec<&Shape> = page.shapes.iter()
+                    .filter(|sh| sh.kind != "connector" && sh.kind != "ink")
+                    .collect();
+                for i in 0..shapes.len() {
+                    for j in (i + 1)..shapes.len() {
+                        let (a, b) = (shapes[i], shapes[j]);
+                        let ox = (a.x + a.width).min(b.x + b.width) - a.x.max(b.x);
+                        let oy = (a.y + a.height).min(b.y + b.height) - a.y.max(b.y);
+                        if ox > 0.0 && oy > 0.0 {
+                            let area = ox * oy;
+                            let min_area = (a.width * a.height).min(b.width * b.height);
+                            if min_area > 0.0 && area > 0.25 * min_area {
+                                issues.push(Issue { page: pi,
+                                    shape_id: b.id.clone(), rule: "overlap".into(),
+                                    message: format!("'{}' overlaps '{}'",
+                                        if b.text.trim().is_empty() { "Shape" } else { b.text.trim() },
+                                        if a.text.trim().is_empty() { "Shape" } else { a.text.trim() }) });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        issues.retain(|i| !ignored.contains(&i.key()));
+        let n = issues.len();
+        self.issues = issues;
+        self.show_issues = true;
+        self.status = if n == 0 {
+            "Diagram check complete: no issues found.".into()
+        } else {
+            format!("Diagram check complete: {n} issue(s) found.")
+        };
+    }
+
+    fn workflow_import(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Workflow JSON", &["json"])
+            .set_title("Import Workflow").pick_file() else { return };
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) => {
+                self.report = vec![format!("Cannot read file: {e}")];
+                self.report_open = true;
+                return;
+            }
+        };
+        let parsed: Result<serde_json::Value, _> = serde_json::from_str(&text);
+        let Ok(root) = parsed else {
+            self.report = vec!["That file is not valid JSON.".into()];
+            self.report_open = true;
+            return;
+        };
+        let title = root.get("title").and_then(|v| v.as_str())
+            .unwrap_or("Workflow").to_string();
+        let steps = root.get("steps").cloned()
+            .or_else(|| if root.is_array() { Some(root.clone()) } else { None });
+        let Some(steps) = steps.and_then(|v| v.as_array().cloned()) else {
+            self.report = vec!["No 'steps' array found in that workflow file.".into()];
+            self.report_open = true;
+            return;
+        };
+        let name = self.unique_page_name(&title);
+        let mut page = model::Page::new(&name);
+        let mut prev: Option<String> = None;
+        let mut y = 70.0f32;
+        for step in &steps {
+            let sname = step.get("name").and_then(|v| v.as_str())
+                .unwrap_or("Step").to_string();
+            let stype = step.get("type").and_then(|v| v.as_str())
+                .unwrap_or("action").to_lowercase();
+            let (kind, w, h, fill): (&str, f32, f32, &str) = match stype.as_str() {
+                "start" => ("ellipse", 110.0, 52.0, "#E2EFDA"),
+                "end" => ("ellipse", 110.0, 52.0, "#FCE4E4"),
+                "decision" => ("diamond", 140.0, 84.0, "#FFF2CC"),
+                "stage" => ("rect", 240.0, 54.0, "#DDEBF7"),
+                _ => ("rect", 160.0, 60.0, "#FFFFFF"),
+            };
+            let mut sh = Shape::new(next_id("shape"), kind,
+                                    400.0 - w / 2.0, y, w, h);
+            sh.text = sname;
+            sh.fill = fill.into();
+            if let Some(p) = &prev {
+                page.connectors.push(model::Connector::new(
+                    next_id("conn"), p, &sh.id));
+            }
+            prev = Some(sh.id.clone());
+            page.shapes.push(sh);
+            y += h + 46.0;
+        }
+        let n = page.shapes.len();
+        self.doc.pages.push(page);
+        self.doc.current = self.doc.pages.len() - 1;
+        self.selection.clear();
+        self.zoom = 0.0;
+        self.status = format!("Workflow '{name}' imported with {n} step(s).");
+    }
+
+    fn workflow_export(&mut self) {
+        let mut shapes: Vec<&Shape> = self.doc.page().shapes.iter()
+            .filter(|sh| sh.kind != "connector" && sh.kind != "ink")
+            .collect();
+        shapes.sort_by(|a, b| a.y.partial_cmp(&b.y).unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal)));
+        let steps: Vec<serde_json::Value> = shapes.iter().map(|sh| {
+            let ty = match sh.kind.as_str() {
+                "ellipse" => "start/end",
+                "diamond" => "decision",
+                other => other,
+            };
+            serde_json::json!({
+                "name": if sh.text.trim().is_empty() { sh.name.clone() } else { sh.text.clone() },
+                "type": ty,
+            })
+        }).collect();
+        let out = serde_json::json!({
+            "title": self.doc.title,
+            "page": self.doc.page().name,
+            "steps": steps,
+        });
+        self.export_text = serde_json::to_string_pretty(&out)
+            .unwrap_or_else(|_| "{}".into());
+        self.export_open = true;
+        self.status = "Workflow exported as JSON (reading order, top to bottom).".into();
+    }
+
+    fn stage_outline(&mut self) {
+        let at = self.insert_spot();
+        let gid = next_id("stage");
+        let mut made: Vec<String> = Vec::new();
+        let mut header = Shape::new(next_id("shape"), "rect",
+                                    at.x - 140.0, at.y - 90.0, 280.0, 46.0);
+        header.text = "Stage".into();
+        header.fill = "#DDEBF7".into();
+        header.group_id = gid.clone();
+        made.push(header.id.clone());
+        self.doc.page_mut().shapes.push(header);
+        for i in 0..3 {
+            let mut step = Shape::new(next_id("shape"), "rect",
+                at.x - 110.0, at.y - 30.0 + i as f32 * 64.0, 220.0, 50.0);
+            step.text = format!("Step {}", i + 1);
+            step.group_id = gid.clone();
+            made.push(step.id.clone());
+            self.doc.page_mut().shapes.push(step);
+        }
+        self.selection = made;
+        self.status = "Stage outline inserted (grouped).".into();
+    }
+
+    fn workflow_create(&mut self) {
+        let name = self.unique_page_name("Workflow");
+        let mut page = model::Page::new(&name);
+        let parts: [(&str, &str, f32, f32, f32, f32, &str); 5] = [
+            ("ellipse", "Start", 400.0, 60.0, 110.0, 52.0, "#E2EFDA"),
+            ("rect", "Stage 1", 400.0, 158.0, 240.0, 54.0, "#DDEBF7"),
+            ("rect", "Action", 400.0, 258.0, 160.0, 60.0, "#FFFFFF"),
+            ("diamond", "Approved?", 400.0, 364.0, 140.0, 84.0, "#FFF2CC"),
+            ("ellipse", "End", 400.0, 494.0, 110.0, 52.0, "#FCE4E4"),
+        ];
+        let mut prev: Option<String> = None;
+        for (kind, text, cx, cy, w, h, fill) in parts {
+            let mut sh = Shape::new(next_id("shape"), kind,
+                                    cx - w / 2.0, cy - h / 2.0, w, h);
+            sh.text = text.into();
+            sh.fill = fill.into();
+            if let Some(p) = &prev {
+                page.connectors.push(model::Connector::new(
+                    next_id("conn"), p, &sh.id));
+            }
+            prev = Some(sh.id.clone());
+            page.shapes.push(sh);
+        }
+        self.doc.pages.push(page);
+        self.doc.current = self.doc.pages.len() - 1;
+        self.selection.clear();
+        self.zoom = 0.0;
+        self.status = format!("Workflow page '{name}' created.");
+    }
+
     // ------------------------------------------------------------ dialogs
     fn poll_ai(&mut self) {
         if let Some(rx) = &self.ai_rx {
@@ -3047,6 +3516,64 @@ impl DiagramApp {
         }
     }
 
+    fn process_windows(&mut self, ctx: &egui::Context) {
+        if !self.show_issues {
+            return;
+        }
+        let mut open = true;
+        let mut goto: Option<(usize, String)> = None;
+        let mut ignore: Option<String> = None;
+        egui::Window::new("Issues").open(&mut open)
+            .resizable(true).default_size([460.0, 300.0]).show(ctx, |ui| {
+            if self.issues.is_empty() {
+                ui.label("No issues. Run Check Diagram from the Process tab.");
+            }
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                for issue in &self.issues {
+                    ui.horizontal(|ui| {
+                        let page_name = self.doc.pages.get(issue.page)
+                            .map(|p| p.name.clone()).unwrap_or_default();
+                        if ui.button(format!("[{}] {} — {}", issue.rule,
+                                             page_name, issue.message)).clicked() {
+                            goto = Some((issue.page, issue.shape_id.clone()));
+                        }
+                        if ui.button("Ignore").clicked() {
+                            ignore = Some(issue.key());
+                        }
+                    });
+                }
+            });
+            if !self.issues.is_empty() {
+                ui.separator();
+                if ui.button("Clear ignored issues").clicked() {
+                    let mut root = if self.doc.data_graphics.is_object() {
+                        self.doc.data_graphics.clone()
+                    } else {
+                        serde_json::json!({})
+                    };
+                    root["ignored_issues"] = serde_json::json!([]);
+                    self.doc.data_graphics = root;
+                    self.status = "Ignored issues cleared — run Check Diagram again.".into();
+                }
+            }
+        });
+        self.show_issues = open;
+        if let Some((page, shape_id)) = goto {
+            if page < self.doc.pages.len() {
+                self.doc.current = page;
+                self.selection = if shape_id.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![shape_id]
+                };
+                self.zoom = 0.0;
+            }
+        }
+        if let Some(key) = ignore {
+            self.ignore_issue(&key);
+        }
+    }
+
     fn dialogs(&mut self, ctx: &egui::Context) {
         if self.ai_open {
             let mut open = self.ai_open;
@@ -3088,6 +3615,7 @@ impl DiagramApp {
         }
         self.chart_editor_window(ctx);
         self.data_windows(ctx);
+        self.process_windows(ctx);
         if self.icons_open {
             let mut open = self.icons_open;
             let mut picked: Option<Master> = None;
@@ -5345,6 +5873,51 @@ mod insert_tests {
         let json = serde_json::to_string(&app.doc).unwrap();
         let back: DiagramDocument = serde_json::from_str(&json).unwrap();
         assert!(back.datasets.get("sources").is_some());
+    }
+
+    #[test]
+    fn process_subprocess_and_validation() {
+        let mut app = DiagramApp::new();
+        let a = t_shape(&mut app, "rect", 50.0, 50.0);
+        let b = t_shape(&mut app, "rect", 300.0, 50.0);
+        app.selection = vec![a.clone(), b.clone()];
+        app.subprocess_create_from_selection();
+        // shapes moved to the new page; one subprocess shape remains here
+        assert_eq!(app.doc.pages.len(), 2);
+        assert_eq!(app.doc.pages[0].shapes.len(), 1);
+        assert_eq!(app.doc.pages[1].shapes.len(), 2);
+        let sub = app.doc.pages[0].shapes[0].clone();
+        assert!(sub.extras.get("subprocess_page").is_some());
+        app.goto_subprocess(&sub);
+        assert_eq!(app.doc.current, 1);
+        // validation: two text-less shapes, unconnected (no connectors -> skipped),
+        // plus duplicates after setting the same text
+        app.doc.pages[1].shapes[0].text = "Same".into();
+        app.doc.pages[1].shapes[1].text = "Same".into();
+        app.check_diagram();
+        let rules: Vec<&str> = app.issues.iter().map(|i| i.rule.as_str()).collect();
+        assert!(rules.contains(&"duplicate-text"), "issues: {rules:?}");
+        // ignoring removes it persistently
+        let key = app.issues.iter().find(|i| i.rule == "duplicate-text")
+            .unwrap().key();
+        app.ignore_issue(&key);
+        assert!(app.issues.iter().all(|i| i.key() != key));
+        // workflow creation builds a chained 5-step page
+        app.workflow_create();
+        let wf = app.doc.pages.last().unwrap();
+        assert_eq!(wf.shapes.len(), 5);
+        assert_eq!(wf.connectors.len(), 4);
+    }
+
+    #[test]
+    fn process_workflow_export() {
+        let mut app = DiagramApp::new();
+        let a = t_shape(&mut app, "rect", 50.0, 50.0);
+        app.doc.page_mut().shapes.iter_mut().find(|x| x.id == a)
+            .unwrap().text = "Approve".into();
+        app.workflow_export();
+        assert!(app.export_text.contains("Approve"));
+        assert!(app.export_text.contains("\"steps\""));
     }
 
     #[test]

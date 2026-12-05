@@ -1,4 +1,4 @@
-//! vMAP-Studio 2.11 — Rust port.
+//! vMAP-Studio 2.12 — Rust port.
 //!
 //! Default UI mirrors Microsoft Visio (see the diagram editor): ribbon,
 //! Shapes pane, rulers, page tabs, status bar. The mind-map editor is
@@ -70,7 +70,7 @@ impl eframe::App for VmapApp {
         ctx.set_visuals(egui::Visuals::light());
         egui::TopBottomPanel::top("appbar").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("vMAP-Studio 2.11").strong().size(15.0));
+                ui.label(egui::RichText::new("vMAP-Studio 2.12").strong().size(15.0));
                 ui.separator();
                 if ui.selectable_label(self.mode == Mode::Diagram, "▦ Diagram").clicked() {
                     self.mode = Mode::Diagram;
@@ -146,10 +146,10 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 800.0])
-            .with_title("Drawing1 — vMAP-Studio 2.11"),
+            .with_title("Drawing1 — vMAP-Studio 2.12"),
         ..Default::default()
     };
-    eframe::run_native("vMAP-Studio 2.11", options, Box::new(|cc| {
+    eframe::run_native("vMAP-Studio 2.12", options, Box::new(|cc| {
         cc.egui_ctx.set_fonts(icon_fonts());
         Ok(Box::new(VmapApp::new()))
     }))

@@ -115,6 +115,12 @@ the second mode (top-left switch).
   phone/mail icons; Insert Legend builds a color-by legend or a data
   summary; Link Data and the Advanced Data Graphics menu work on all
   linked shapes at once.
+- **Process tab** — subprocesses (Create New page, Link to Existing,
+  Create from Selection; double-clicking a subprocess shape opens its
+  page), Diagram Validation (Check Diagram with rules for missing text,
+  unconnected shapes, duplicate text and overlaps, an Issues window and
+  per-issue Ignore), and workflow tools: Import/Export of workflow JSON,
+  Stage Outline and Create Workflow.
 - **Mind maps** — topic tree with balanced layout, inline editing,
   Tab/Enter/Del shortcuts, drag to offset topics, JSON save/load.
 
