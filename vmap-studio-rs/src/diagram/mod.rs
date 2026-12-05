@@ -253,6 +253,7 @@ pub struct DiagramApp {
     val_dup: bool,
     val_overlap: bool,
     dict: Option<std::collections::HashSet<String>>,
+    fa_dict: Option<std::collections::HashSet<String>>,
     spell_issues: Vec<SpellIssue>,
     show_spelling: bool,
     spell_ignore: std::collections::HashSet<String>,
@@ -316,7 +317,8 @@ impl DiagramApp {
             sd_new_key: String::new(), sd_new_val: String::new(),
             show_issues: false, issues: Vec::new(),
             val_text: true, val_conn: true, val_dup: true, val_overlap: true,
-            dict: None, spell_issues: Vec::new(), show_spelling: false,
+            dict: None, fa_dict: None,
+            spell_issues: Vec::new(), show_spelling: false,
             spell_ignore: Default::default(),
             lookup: None, lookup_rx: None,
             comment_edit: None, show_comments: false, show_report: false,
@@ -3426,17 +3428,39 @@ impl DiagramApp {
     }
 
     // ------------------------------------------------------------ review tab
-    fn ensure_dict(&mut self) {
-        if self.dict.is_none() {
+    fn fa_normalize(text: &str) -> String {
+        text.replace('\u{64a}', "\u{6cc}").replace('\u{643}', "\u{6a9}")
+    }
+
+    fn ensure_dict(&mut self, fa: bool) {
+        if fa {
+            if self.fa_dict.is_none() {
+                const WORDS: &str = include_str!("../../assets/fa_words.txt");
+                self.fa_dict = Some(WORDS.lines()
+                    .map(|w| Self::fa_normalize(w.trim()))
+                    .filter(|w| !w.is_empty()).collect());
+            }
+        } else if self.dict.is_none() {
             const WORDS: &str = include_str!("../../assets/words.txt");
             self.dict = Some(WORDS.lines().map(|w| w.trim().to_lowercase())
                 .filter(|w| !w.is_empty()).collect());
         }
     }
 
-    fn spell_suggest(&self, word: &str) -> Vec<String> {
-        let Some(dict) = &self.dict else { return Vec::new() };
-        let w = word.to_lowercase();
+    fn spell_suggest(&self, word: &str, fa: bool) -> Vec<String> {
+        let dict = if fa { &self.fa_dict } else { &self.dict };
+        let Some(dict) = dict else { return Vec::new() };
+        let alphabet: Vec<char> = if fa {
+            "\u{622}\u{627}\u{628}\u{67e}\u{62a}\u{62b}\u{62c}\u{686}\u{62d}\u{62e}\u{62f}\u{630}\u{631}\u{632}\u{698}\u{633}\u{634}\u{635}\u{636}\u{637}\u{638}\u{639}\u{63a}\u{641}\u{642}\u{6a9}\u{6af}\u{644}\u{645}\u{646}\u{648}\u{647}\u{6cc}"
+                .chars().collect()
+        } else {
+            ('a'..='z').collect()
+        };
+        let w = if fa {
+            Self::fa_normalize(word)
+        } else {
+            word.to_lowercase()
+        };
         let chars: Vec<char> = w.chars().collect();
         let mut found: std::collections::HashMap<String, usize> =
             std::collections::HashMap::new();
@@ -3446,8 +3470,8 @@ impl DiagramApp {
             del.remove(i);
             edits1.push(del.into_iter().collect());
             let mut rep: Vec<char> = chars.clone();
-            for c in 'a'..='z' {
-                rep[i] = c;
+            for c in &alphabet {
+                rep[i] = *c;
                 edits1.push(rep.iter().collect());
             }
             if i + 1 < chars.len() {
@@ -3457,9 +3481,9 @@ impl DiagramApp {
             }
         }
         for i in 0..=chars.len() {
-            for c in 'a'..='z' {
+            for c in &alphabet {
                 let mut ins = chars.clone();
-                ins.insert(i, c);
+                ins.insert(i, *c);
                 edits1.push(ins.into_iter().collect());
             }
         }
@@ -3488,35 +3512,63 @@ impl DiagramApp {
     }
 
     fn spell_check(&mut self) {
-        if !self.proof_lang.starts_with("English") {
+        let fa = self.proof_lang == "\u{641}\u{627}\u{631}\u{633}\u{6cc}";
+        if !fa && !self.proof_lang.starts_with("English") {
             self.report = vec![format!(
-                "Proofing language is {} — only the English dictionary is installed.",
+                "Proofing language is {} \u{2014} only the English and Persian dictionaries are installed.",
                 self.proof_lang)];
             self.report_open = true;
             return;
         }
-        self.ensure_dict();
-        let dict = self.dict.clone().unwrap_or_default();
+        self.ensure_dict(fa);
+        let dict = if fa {
+            self.fa_dict.clone()
+        } else {
+            self.dict.clone()
+        }.unwrap_or_default();
         let mut issues: Vec<SpellIssue> = Vec::new();
         for (pi, page) in self.doc.pages.iter().enumerate() {
             for sh in &page.shapes {
                 let mut seen: std::collections::HashSet<String> =
                     std::collections::HashSet::new();
-                for token in sh.text.split(|c: char| !(c.is_alphabetic() || c == '\'')) {
+                for token in sh.text.split(|c: char| {
+                    !(c.is_alphabetic() || c == '\'' || c == '\u{200c}')
+                }) {
                     let word = token.trim_matches('\'');
-                    if word.len() < 2 || !word.chars().all(|c| c.is_alphabetic() || c == '\'') {
+                    if word.chars().count() < 2
+                        || !word.chars().all(|c| c.is_alphabetic()
+                                             || c == '\'' || c == '\u{200c}') {
                         continue;
                     }
-                    let lower = word.to_lowercase();
-                    if seen.contains(&lower) { continue; }
-                    seen.insert(lower.clone());
-                    if dict.contains(&lower) || self.spell_ignore.contains(&lower) {
+                    let key = if fa {
+                        Self::fa_normalize(word)
+                    } else {
+                        word.to_lowercase()
+                    };
+                    if seen.contains(&key) { continue; }
+                    seen.insert(key.clone());
+                    if dict.contains(&key)
+                        || self.spell_ignore.contains(&key)
+                        || self.spell_ignore.contains(&word.to_lowercase()) {
                         continue;
                     }
-                    // possessive/plural fallback: strip trailing 's or s
-                    let stem = lower.strip_suffix("'s").or_else(|| lower.strip_suffix('s'))
-                        .unwrap_or(&lower);
-                    if dict.contains(stem) { continue; }
+                    let stem_ok = if fa {
+                        ["\u{200c}\u{647}\u{627}", "\u{647}\u{627}",
+                         "\u{200c}\u{647}\u{627}\u{6cc}", "\u{647}\u{627}\u{6cc}",
+                         "\u{200c}\u{627}\u{645}", "\u{200c}\u{627}\u{62a}",
+                         "\u{200c}\u{627}\u{634}"]
+                            .iter().any(|suf| {
+                                key.strip_suffix(suf)
+                                    .map(|stem| dict.contains(stem))
+                                    .unwrap_or(false)
+                            })
+                    } else {
+                        let stem = key.strip_suffix("'s")
+                            .or_else(|| key.strip_suffix('s'))
+                            .unwrap_or(&key);
+                        dict.contains(stem)
+                    };
+                    if stem_ok { continue; }
                     issues.push(SpellIssue {
                         word: word.to_string(), page: pi,
                         shape_id: sh.id.clone(), suggestions: Vec::new(),
@@ -3525,7 +3577,7 @@ impl DiagramApp {
             }
         }
         for issue in &mut issues {
-            issue.suggestions = self.spell_suggest(&issue.word);
+            issue.suggestions = self.spell_suggest(&issue.word, fa);
         }
         let n = issues.len();
         self.spell_issues = issues;
@@ -4163,6 +4215,7 @@ impl DiagramApp {
             }
             if let Some(word) = ignore {
                 self.spell_ignore.insert(word.to_lowercase());
+                self.spell_ignore.insert(Self::fa_normalize(&word));
                 self.spell_issues.retain(|i| i.word != word);
             }
             if let Some((idx, sug)) = replace {
@@ -6774,6 +6827,25 @@ mod insert_tests {
         assert!(msgs.iter().any(|m| m.contains("dark fill")), "{msgs:?}");
         assert!(msgs.iter().any(|m| m.contains("no text and no ScreenTip")),
                 "{msgs:?}");
+    }
+
+    #[test]
+    fn review_spelling_persian() {
+        let mut app = DiagramApp::new();
+        app.proof_lang = "\u{641}\u{627}\u{631}\u{633}\u{6cc}".into();
+        let a = t_shape(&mut app, "rect", 50.0, 50.0);
+        // correct words incl. a ZWNJ form and Arabic-letter typing of کتاب,
+        // plus one typo (کتات for کتاب)
+        app.doc.page_mut().shapes.iter_mut().find(|x| x.id == a)
+            .unwrap().text = "\u{6a9}\u{62a}\u{627}\u{628} \u{62e}\u{648}\u{628} \u{627}\u{633}\u{62a} \u{648} \u{645}\u{6cc}\u{200c}\u{634}\u{648}\u{62f} \u{648} \u{643}\u{62a}\u{627}\u{628} \u{6a9}\u{62a}\u{627}\u{62a}".into();
+        app.spell_check();
+        let words: Vec<&str> = app.spell_issues.iter().map(|i| i.word.as_str()).collect();
+        assert_eq!(words, vec!["\u{6a9}\u{62a}\u{627}\u{62a}"],
+                   "only the typo should be flagged, got: {words:?}");
+        let issue = &app.spell_issues[0];
+        assert!(issue.suggestions.contains(
+            &"\u{6a9}\u{62a}\u{627}\u{628}".to_string()),
+            "suggestions: {:?}", issue.suggestions);
     }
 
     #[test]
