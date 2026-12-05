@@ -159,16 +159,12 @@ pub fn layout_document(spec: &Value) -> Result<(DiagramDocument, Vec<String>), S
     Ok((doc, notes))
 }
 
-pub fn gemini_generate(prompt: &str, api_key: &str, model: &str) -> Result<String, String> {
+fn gemini_call(body: Value, api_key: &str, model: &str) -> Result<String, String> {
     if api_key.is_empty() {
         return Err("No Gemini API key — paste one in the dialog or set GEMINI_API_KEY.".into());
     }
     let url = format!(
         "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent");
-    let body = serde_json::json!({
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"responseMimeType": "application/json"}
-    });
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(120))
         .build()
@@ -191,6 +187,42 @@ pub fn gemini_generate(prompt: &str, api_key: &str, model: &str) -> Result<Strin
         .and_then(|t| t.as_str())
         .map(|s| s.to_string())
         .ok_or_else(|| "Gemini returned no text".into())
+}
+
+pub fn gemini_generate(prompt: &str, api_key: &str, model: &str) -> Result<String, String> {
+    let body = serde_json::json!({
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"responseMimeType": "application/json"}
+    });
+    gemini_call(body, api_key, model)
+}
+
+pub fn b64_encode(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+/// Handwriting recognition for the Draw tab's Ink to Text: sends a PNG
+/// rendering of the selected ink strokes to Gemini vision.
+pub fn recognize_ink(png_b64: &str, api_key: &str, model: &str) -> Result<String, String> {
+    let body = serde_json::json!({
+        "contents": [{"parts": [
+            {"inline_data": {"mime_type": "image/png", "data": png_b64}},
+            {"text": "Transcribe the handwriting in this image exactly as written. Return only the transcribed text - no quotes, no commentary, no markdown."}
+        ]}]
+    });
+    gemini_call(body, api_key, model)
 }
 
 pub fn generate_diagram(description: &str, api_key: &str, model: &str)

@@ -16,6 +16,8 @@ enum Tool {
     Pointer,
     Connector,
     Text,
+    Draw,
+    Erase,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -150,6 +152,13 @@ pub struct DiagramApp {
     report: Vec<String>,
     report_open: bool,
     pending_connector_style: String,
+    ink_current: Option<Vec<egui::Pos2>>,
+    pen_color: String,
+    pen_width: f32,
+    pen_highlighter: bool,
+    ink_rx: Option<mpsc::Receiver<Result<String, String>>>,
+    ink_busy: bool,
+    ink_targets: Vec<String>,
 }
 
 const MASTERS_JSON: &str = include_str!("../../assets/masters.json");
@@ -188,6 +197,11 @@ impl DiagramApp {
             export_open: false, export_text: String::new(),
             report: Vec::new(), report_open: false,
             pending_connector_style: "right_angle".into(),
+            ink_current: None,
+            pen_color: "#000000".into(),
+            pen_width: 2.2,
+            pen_highlighter: false,
+            ink_rx: None, ink_busy: false, ink_targets: Vec::new(),
         }
     }
 
@@ -403,25 +417,58 @@ impl DiagramApp {
     /// a locally installed LibreOffice, then import the SVG.
     fn convert_vsd_via_libreoffice(&self, path: &std::path::Path)
             -> Result<String, String> {
-        let candidates = ["soffice", "/usr/bin/soffice",
-                          "/opt/libreoffice/program/soffice",
-                          "C:\\Program Files\\LibreOffice\\program\\soffice.exe",
-                          "C:\\Program Files (x86)\\LibreOffice\\program\\soffice.exe"];
+        // Find LibreOffice: PATH first, then the standard install
+        // locations. The Windows installer does NOT add soffice to PATH,
+        // and it may live in Program Files (x86), a per-user install, or
+        // under ProgramW6432 — check them all, preferring soffice.com
+        // (the console build, which waits for the conversion to finish;
+        // soffice.exe detaches and returns before the file exists).
+        let mut candidates: Vec<String> = vec!["soffice".to_string()];
+        if cfg!(windows) {
+            for var in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
+                if let Ok(base) = std::env::var(var) {
+                    for exe in ["soffice.com", "soffice.exe"] {
+                        candidates.push(format!(
+                            "{base}\\LibreOffice\\program\\{exe}"));
+                    }
+                }
+            }
+            if let Ok(local) = std::env::var("LOCALAPPDATA") {
+                for exe in ["soffice.com", "soffice.exe"] {
+                    candidates.push(format!(
+                        "{local}\\Programs\\LibreOffice\\program\\{exe}"));
+                }
+            }
+        } else {
+            candidates.push("/usr/bin/soffice".to_string());
+            candidates.push("/opt/libreoffice/program/soffice".to_string());
+            candidates.push("/snap/bin/libreoffice".to_string());
+            candidates.push("libreoffice".to_string());
+        }
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
         let outdir = std::env::temp_dir().join(format!("vmap-vsd-{stamp}"));
         std::fs::create_dir_all(&outdir).map_err(|e| e.to_string())?;
+        let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let svg_path = outdir.join(format!("{stem}.svg"));
         let mut last_err = String::new();
-        for cand in candidates {
+        let mut spawned_any = false;
+        for cand in &candidates {
+            if (cand.contains('\\') || cand.contains('/'))
+                && !std::path::Path::new(cand).exists() { continue; }
             match std::process::Command::new(cand)
                 .args(["--headless", "--convert-to", "svg", "--outdir"])
                 .arg(&outdir).arg(path)
                 .output()
             {
                 Ok(out) => {
-                    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    let svg_path = outdir.join(format!("{stem}.svg"));
+                    spawned_any = true;
+                    // soffice.exe may return before writing; poll briefly.
+                    for _ in 0..60 {
+                        if svg_path.exists() { break; }
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                    }
                     if svg_path.exists() {
                         return std::fs::read_to_string(&svg_path)
                             .map_err(|e| e.to_string());
@@ -431,12 +478,24 @@ impl DiagramApp {
                 Err(e) => { last_err = e.to_string(); }
             }
         }
-        Err(format!("legacy .vsd import needs LibreOffice installed (it converts the                      file to SVG first). Conversion did not succeed: {last_err}"))
+        let ext = path.extension().map(|e| e.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "vsd".to_string());
+        if !spawned_any {
+            Err(format!("legacy .{ext} files are converted through LibreOffice, \
+                         but LibreOffice was not found on this computer. \
+                         Install it free from libreoffice.org and try again — \
+                         or open the file in Visio and save it as .vsdx / .vssx, \
+                         which vMAP-Studio imports natively."))
+        } else {
+            Err(format!("LibreOffice was found but the .{ext} conversion \
+                          failed: {last_err}"))
+        }
     }
 
     // ------------------------------------------------------------ main ui
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         self.poll_ai();
+        self.poll_ink();
         if self.backstage.is_some() {
             egui::CentralPanel::default().show_inside(ui, |ui| self.backstage_ui(ui));
             self.dialogs(ui.ctx());
@@ -456,7 +515,7 @@ impl DiagramApp {
 
     fn ribbon(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            for tab in ["File", "Home", "Insert", "Design", "View"] {
+            for tab in ["File", "Home", "Insert", "Draw", "Design", "View"] {
                 if ui.selectable_label(self.ribbon_tab == tab, tab).clicked() {
                     if tab == "File" {
                         self.backstage = Some(BackstageTab::Home);
@@ -610,6 +669,101 @@ impl DiagramApp {
                         if ui.button("⇤\nExport Mermaid…").clicked() {
                             self.export_text = textio::export_mermaid(&self.doc);
                             self.export_open = true;
+                        }
+                    });
+                }
+                "Draw" => {
+                    ribbon_group(ui, "Tools", |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.add(egui::Button::new("\u{27a4}\nSelect")
+                                .selected(self.tool == Tool::Pointer)).clicked() {
+                                self.tool = Tool::Pointer;
+                            }
+                            if ui.add(egui::Button::new("\u{270e}\nDraw with Touch")
+                                .selected(self.tool == Tool::Draw)).clicked() {
+                                self.tool = Tool::Draw;
+                            }
+                            if ui.add(egui::Button::new("\u{232b}\nStroke Eraser")
+                                .selected(self.tool == Tool::Erase)).clicked() {
+                                self.tool = Tool::Erase;
+                            }
+                            if ui.add(egui::Button::new("\u{25cc}\nLasso Select")
+                                .selected(self.tool == Tool::Pointer
+                                          && self.select_mode == SelectMode::Lasso)).clicked() {
+                                self.tool = Tool::Pointer;
+                                self.select_mode = SelectMode::Lasso;
+                            }
+                        });
+                    });
+                    ribbon_group(ui, "Pens", |ui| {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                let rows: [[(&str, f32, bool); 7]; 2] = [
+                                    [("#000000", 2.2, false), ("#e81123", 2.2, false),
+                                     ("#2e75b6", 2.2, false), ("#548235", 2.2, false),
+                                     ("#808080", 1.2, false), ("#ffff00", 10.0, true),
+                                     ("#00ffff", 10.0, true)],
+                                    [("#000000", 3.5, false), ("#e81123", 3.5, false),
+                                     ("#2e75b6", 3.5, false), ("#548235", 3.5, false),
+                                     ("#404040", 2.2, false), ("#00ff00", 10.0, true),
+                                     ("#ff00ff", 10.0, true)],
+                                ];
+                                for row in rows {
+                                    ui.horizontal(|ui| {
+                                        for (hexv, w, hl) in row {
+                                            let selected = self.pen_color == hexv
+                                                && (self.pen_width - w).abs() < 0.01
+                                                && self.pen_highlighter == hl;
+                                            if pen_swatch(ui, hexv, w, hl, selected) {
+                                                self.pen_color = hexv.to_string();
+                                                self.pen_width = w;
+                                                self.pen_highlighter = hl;
+                                                self.tool = Tool::Draw;
+                                            }
+                                        }
+                                    });
+                                }
+                            });
+                            ui.vertical(|ui| {
+                                ui.menu_button("\u{1f58c} Color \u{25be}", |ui| {
+                                    if let Some(c) = color_grid(ui) {
+                                        self.pen_color = c;
+                                        self.tool = Tool::Draw;
+                                        ui.close_menu();
+                                    }
+                                });
+                                ui.menu_button("\u{2263} Thickness \u{25be}", |ui| {
+                                    for (label, w, hl) in [
+                                        ("Fine \u{2014} 1 pt", 1.0, false),
+                                        ("Medium \u{2014} 2 pt", 2.2, false),
+                                        ("Bold \u{2014} 3.5 pt", 3.5, false),
+                                        ("Extra bold \u{2014} 5 pt", 5.0, false),
+                                        ("Highlighter \u{2014} 10 pt", 10.0, true),
+                                        ("Wide highlighter \u{2014} 14 pt", 14.0, true),
+                                    ] {
+                                        let sel = (self.pen_width - w).abs() < 0.01
+                                            && self.pen_highlighter == hl;
+                                        if ui.selectable_label(sel, label).clicked() {
+                                            self.pen_width = w;
+                                            self.pen_highlighter = hl;
+                                            self.tool = Tool::Draw;
+                                            ui.close_menu();
+                                        }
+                                    }
+                                });
+                            });
+                        });
+                    });
+                    ribbon_group(ui, "Convert", |ui| {
+                        let any_ink = self.doc.page().shapes.iter().any(|sh|
+                            sh.kind == "ink" && self.selection.contains(&sh.id));
+                        let label = if self.ink_busy { "Reading\u{2026}" } else { "Ink to Text" };
+                        if ui.add_enabled(any_ink && !self.ink_busy,
+                                          egui::Button::new(format!("\u{1f58a}\n{label}"))).clicked() {
+                            self.ink_to_text();
+                        }
+                        if !any_ink {
+                            ui.label(egui::RichText::new("select a stroke first").small().weak());
                         }
                     });
                 }
@@ -919,6 +1073,8 @@ impl DiagramApp {
                 }
                 painter.rect_stroke(rect, 0.0,
                     egui::Stroke::new(1.0, egui::Color32::from_rgb(0x99, 0x99, 0x99)));
+            } else if shape.kind == "ink" {
+                draw_ink_shape(&painter, shape, origin, self.zoom);
             } else if ex_str(shape, "field").is_some() {
                 let mut s = shape.clone();
                 s.text = self.field_value(ex_str(shape, "field").unwrap_or(""));
@@ -974,6 +1130,19 @@ impl DiagramApp {
                 painter.add(egui::Shape::line(screen.clone(), egui::Stroke::new(1.2, accent)));
                 painter.line_segment([screen[screen.len() - 1], screen[0]],
                                       egui::Stroke::new(1.2, accent));
+            }
+        }
+        if let Some(pts) = &self.ink_current {
+            if pts.len() > 1 {
+                let mut col = color(&self.pen_color);
+                if self.pen_highlighter {
+                    col = egui::Color32::from_rgba_unmultiplied(
+                        col.r(), col.g(), col.b(), 110);
+                }
+                let screen: Vec<egui::Pos2> = pts.iter()
+                    .map(|p| origin + p.to_vec2() * self.zoom).collect();
+                painter.add(egui::Shape::line(screen,
+                    egui::Stroke::new((self.pen_width * self.zoom).max(1.0), col)));
             }
         }
         if response.hovered() && self.drag_map.is_none() && self.marquee.is_none()
@@ -1066,6 +1235,14 @@ impl DiagramApp {
         } else if response.drag_started() {
             if let Some(pos) = pointer {
                 let doc_pos = to_doc(pos);
+                if self.tool == Tool::Draw {
+                    self.ink_current = Some(vec![doc_pos]);
+                    return;
+                }
+                if self.tool == Tool::Erase {
+                    self.erase_ink_at(doc_pos);
+                    return;
+                }
                 if self.selection.len() == 1 {
                     let sel = self.selection[0].clone();
                     if let Some(shape) = self.doc.page().shapes.iter().find(|s| s.id == sel) {
@@ -1121,7 +1298,20 @@ impl DiagramApp {
         }
         if response.dragged() {
             let delta = response.drag_delta();
-            if let Some(id) = self.resizing.clone() {
+            if self.tool == Tool::Draw {
+                if let Some(pos) = pointer {
+                    let dp = to_doc(pos);
+                    if let Some(pts) = &mut self.ink_current {
+                        if pts.last().map(|l| l.distance(dp) > 1.5).unwrap_or(true) {
+                            pts.push(dp);
+                        }
+                    }
+                }
+            } else if self.tool == Tool::Erase {
+                if let Some(pos) = pointer {
+                    self.erase_ink_at(to_doc(pos));
+                }
+            } else if let Some(id) = self.resizing.clone() {
                 if let Some(s) = self.doc.page_mut().shapes.iter_mut().find(|s| s.id == id) {
                     s.width = (s.width + delta.x / self.zoom).max(12.0);
                     s.height = (s.height + delta.y / self.zoom).max(9.0);
@@ -1168,6 +1358,11 @@ impl DiagramApp {
             }
         }
         if response.drag_stopped() {
+            if self.tool == Tool::Draw {
+                if let Some(pts) = self.ink_current.take() {
+                    self.finish_ink(pts);
+                }
+            }
             self.drag_map = None;
             self.resizing = None;
             if let Some((start, current, additive)) = self.marquee.take() {
@@ -1199,7 +1394,9 @@ impl DiagramApp {
         if response.clicked() {
             if let Some(pos) = pointer {
                 let doc_pos = to_doc(pos);
-                if let Some(master) = self.placing.clone() {
+                if self.tool == Tool::Erase {
+                    self.erase_ink_at(doc_pos);
+                } else if let Some(master) = self.placing.clone() {
                     self.place_master(&master, doc_pos);
                     self.placing = None;
                 } else if self.format_armed {
@@ -1333,6 +1530,168 @@ impl DiagramApp {
         page.connectors.retain(|c| !doomed.contains(&c.source_id) && !doomed.contains(&c.target_id));
         self.selection.clear();
         self.status = "Deleted.".into();
+    }
+
+    // ------------------------------------------------------------ ink
+    fn finish_ink(&mut self, pts: Vec<egui::Pos2>) {
+        if pts.is_empty() { return; }
+        let (mut minx, mut miny, mut maxx, mut maxy) =
+            (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for pt in &pts {
+            minx = minx.min(pt.x); miny = miny.min(pt.y);
+            maxx = maxx.max(pt.x); maxy = maxy.max(pt.y);
+        }
+        let pad = self.pen_width / 2.0 + 1.0;
+        minx -= pad; miny -= pad; maxx += pad; maxy += pad;
+        let mut shape = Shape::new(next_id("ink"), "ink", minx, miny,
+                                   (maxx - minx).max(2.0), (maxy - miny).max(2.0));
+        shape.fill = "none".into();
+        shape.stroke = "none".into();
+        let rel: Vec<serde_json::Value> = pts.iter()
+            .map(|pt| serde_json::json!([(pt.x - minx) as f64, (pt.y - miny) as f64]))
+            .collect();
+        set_ex(&mut shape, "points", serde_json::Value::Array(rel));
+        set_ex(&mut shape, "ink_color", serde_json::json!(self.pen_color));
+        set_ex(&mut shape, "ink_width", serde_json::json!(self.pen_width));
+        set_ex(&mut shape, "highlighter", serde_json::json!(self.pen_highlighter));
+        let id = shape.id.clone();
+        self.doc.page_mut().shapes.push(shape);
+        self.selection = vec![id];
+        self.status = "Ink stroke added.".into();
+    }
+
+    fn erase_ink_at(&mut self, doc_pos: egui::Pos2) {
+        let page = self.doc.page();
+        let mut doomed: Vec<String> = Vec::new();
+        for sh in &page.shapes {
+            if sh.kind != "ink" { continue; }
+            let rel = ink_rel_points(sh);
+            let tol = ink_width_of(sh) / 2.0 + 5.0;
+            let origin = egui::pos2(sh.x, sh.y);
+            let hit = rel.windows(2).any(|w| seg_dist(doc_pos,
+                        origin + w[0].to_vec2(), origin + w[1].to_vec2()) <= tol)
+                || (rel.len() == 1
+                    && doc_pos.distance(origin + rel[0].to_vec2()) <= tol);
+            if hit { doomed.push(sh.id.clone()); }
+        }
+        if !doomed.is_empty() {
+            let n = doomed.len();
+            self.doc.page_mut().shapes.retain(|sh| !doomed.contains(&sh.id));
+            self.selection.retain(|id| !doomed.contains(id));
+            self.status = format!("Erased {n} ink stroke(s).");
+        }
+    }
+
+    fn ink_to_text(&mut self) {
+        let targets: Vec<Shape> = self.doc.page().shapes.iter()
+            .filter(|sh| sh.kind == "ink" && self.selection.contains(&sh.id))
+            .cloned().collect();
+        if targets.is_empty() {
+            self.report = vec!["Select an ink stroke first (click it with the Select tool), then use Ink to Text.".into()];
+            self.report_open = true;
+            return;
+        }
+        if self.ai_key.trim().is_empty() {
+            self.report = vec!["Ink to Text reads handwriting with Gemini, and no Gemini API key is set. Open Insert \u{2192} AI Diagram once and paste your key there (or set GEMINI_API_KEY), then try again.".into()];
+            self.report_open = true;
+            return;
+        }
+        let (mut minx, mut miny, mut maxx, mut maxy) =
+            (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for sh in &targets {
+            minx = minx.min(sh.x); miny = miny.min(sh.y);
+            maxx = maxx.max(sh.x + sh.width); maxy = maxy.max(sh.y + sh.height);
+        }
+        let pad = 14.0f32;
+        let wdoc = (maxx - minx) + pad * 2.0;
+        let hdoc = (maxy - miny) + pad * 2.0;
+        let scale = (420.0 / hdoc).clamp(1.0, 6.0).min(1100.0 / wdoc.max(1.0));
+        let iw = (wdoc * scale).ceil().max(8.0) as u32;
+        let ih = (hdoc * scale).ceil().max(8.0) as u32;
+        let mut img = image::RgbImage::from_pixel(iw, ih, image::Rgb([255, 255, 255]));
+        for sh in &targets {
+            let rel = ink_rel_points(sh);
+            let r = ((ink_width_of(sh) * scale) / 2.0).max(1.4);
+            let abs: Vec<(f32, f32)> = rel.iter()
+                .map(|pt| ((sh.x + pt.x - minx + pad) * scale,
+                           (sh.y + pt.y - miny + pad) * scale))
+                .collect();
+            for w in abs.windows(2) {
+                stamp_segment(&mut img, w[0], w[1], r);
+            }
+            if abs.len() == 1 {
+                stamp_circle(&mut img, abs[0].0, abs[0].1, r);
+            }
+        }
+        let mut png: Vec<u8> = Vec::new();
+        let rendered = image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png);
+        if rendered.is_err() {
+            self.report = vec!["Could not render the ink for recognition.".into()];
+            self.report_open = true;
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.ink_rx = Some(rx);
+        self.ink_busy = true;
+        self.ink_targets = targets.iter().map(|sh| sh.id.clone()).collect();
+        let key = self.ai_key.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(ai::recognize_ink(&ai::b64_encode(&png), &key,
+                                              ai::DEFAULT_MODEL));
+        });
+        self.status = "Reading handwriting with Gemini\u{2026}".into();
+    }
+
+    fn poll_ink(&mut self) {
+        let result = match &self.ink_rx {
+            Some(rx) => rx.try_recv().ok(),
+            None => None,
+        };
+        let result = match result {
+            Some(r) => r,
+            None => return,
+        };
+        self.ink_busy = false;
+        self.ink_rx = None;
+        match result {
+            Ok(text) => {
+                let text = text.trim().to_string();
+                if text.is_empty() {
+                    self.report = vec!["Gemini could not read any text in that ink.".into()];
+                    self.report_open = true;
+                    return;
+                }
+                let (mut minx, mut miny, mut maxx, mut maxy) =
+                    (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+                let mut found = false;
+                for sh in &self.doc.page().shapes {
+                    if self.ink_targets.contains(&sh.id) {
+                        found = true;
+                        minx = minx.min(sh.x); miny = miny.min(sh.y);
+                        maxx = maxx.max(sh.x + sh.width);
+                        maxy = maxy.max(sh.y + sh.height);
+                    }
+                }
+                if !found { return; }
+                let doomed = self.ink_targets.clone();
+                self.doc.page_mut().shapes.retain(|sh| !doomed.contains(&sh.id));
+                let mut shape = Shape::new(next_id("shape"), "text", minx, miny,
+                                           (maxx - minx).max(30.0), (maxy - miny).max(14.0));
+                shape.text = text.clone();
+                shape.fill = "none".into();
+                shape.stroke = "none".into();
+                shape.font_size = ((maxy - miny) * 0.6).clamp(10.0, 64.0);
+                let id = shape.id.clone();
+                self.doc.page_mut().shapes.push(shape);
+                self.selection = vec![id];
+                self.status = format!("Ink to text: {text}");
+            }
+            Err(e) => {
+                self.report = vec![e];
+                self.report_open = true;
+            }
+        }
     }
 
     fn copy_selection(&mut self, cut: bool) {
@@ -1983,6 +2342,94 @@ fn draw_rulers(painter: &egui::Painter, area: egui::Rect, origin: egui::Pos2, zo
 }
 
 // ================================================================ SVG out
+// ------------------------------------------------------------ ink (Draw tab)
+fn ink_rel_points(shape: &Shape) -> Vec<egui::Pos2> {
+    let mut out = Vec::new();
+    if let Some(arr) = shape.extras.get("points").and_then(|v| v.as_array()) {
+        for pt in arr {
+            if let (Some(x), Some(y)) = (
+                pt.get(0).and_then(|v| v.as_f64()),
+                pt.get(1).and_then(|v| v.as_f64()),
+            ) {
+                out.push(egui::pos2(x as f32, y as f32));
+            }
+        }
+    }
+    out
+}
+
+fn ink_width_of(shape: &Shape) -> f32 {
+    shape.extras.get("ink_width").and_then(|v| v.as_f64())
+        .unwrap_or(2.2) as f32
+}
+
+fn seg_dist(p: egui::Pos2, a: egui::Pos2, b: egui::Pos2) -> f32 {
+    let ab = b - a;
+    let len2 = ab.x * ab.x + ab.y * ab.y;
+    if len2 <= f32::EPSILON {
+        return p.distance(a);
+    }
+    let t = (((p - a).dot(ab)) / len2).clamp(0.0, 1.0);
+    p.distance(a + ab * t)
+}
+
+fn draw_ink_shape(painter: &egui::Painter, shape: &Shape,
+                  origin: egui::Pos2, zoom: f32) {
+    let rel = ink_rel_points(shape);
+    if rel.is_empty() { return; }
+    let mut col = color(ex_str(shape, "ink_color").unwrap_or("#000000"));
+    if ex_bool(shape, "highlighter") {
+        col = egui::Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 110);
+    }
+    let w = (ink_width_of(shape) * zoom).max(1.0);
+    let pts: Vec<egui::Pos2> = rel.iter()
+        .map(|pt| origin + egui::vec2((shape.x + pt.x) * zoom, (shape.y + pt.y) * zoom))
+        .collect();
+    if pts.len() == 1 {
+        painter.circle_filled(pts[0], w / 2.0, col);
+    } else {
+        painter.add(egui::Shape::line(pts, egui::Stroke::new(w, col)));
+    }
+}
+
+fn ink_svg_body(s: &Shape) -> String {
+    let rel = ink_rel_points(s);
+    if rel.is_empty() { return String::new(); }
+    let mut d = String::new();
+    for (i, pt) in rel.iter().enumerate() {
+        d.push_str(&format!("{}{:.1} {:.1} ", if i == 0 { "M" } else { "L" },
+                            s.x + pt.x, s.y + pt.y));
+    }
+    let col = ex_str(s, "ink_color").unwrap_or("#000000");
+    let op = if ex_bool(s, "highlighter") { " opacity=\"0.45\"" } else { "" };
+    format!("<path d=\"{}\" fill=\"none\" stroke=\"{}\" stroke-width=\"{:.1}\" \
+             stroke-linecap=\"round\" stroke-linejoin=\"round\"{}/>",
+            d.trim_end(), col, ink_width_of(s), op)
+}
+
+fn stamp_circle(img: &mut image::RgbImage, cx: f32, cy: f32, r: f32) {
+    let (w, h) = (img.width() as i32, img.height() as i32);
+    let r2 = r * r;
+    for y in (cy - r).floor() as i32..=(cy + r).ceil() as i32 {
+        for x in (cx - r).floor() as i32..=(cx + r).ceil() as i32 {
+            if x < 0 || y < 0 || x >= w || y >= h { continue; }
+            let d2 = (x as f32 - cx).powi(2) + (y as f32 - cy).powi(2);
+            if d2 <= r2 {
+                img.put_pixel(x as u32, y as u32, image::Rgb([20, 20, 20]));
+            }
+        }
+    }
+}
+
+fn stamp_segment(img: &mut image::RgbImage, a: (f32, f32), b: (f32, f32), r: f32) {
+    let len = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
+    let steps = ((len / (r * 0.5).max(1.0)).ceil() as i32).max(1);
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        stamp_circle(img, a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t, r);
+    }
+}
+
 pub fn export_svg(doc: &DiagramDocument) -> String {
     let page = doc.page();
     let mut out = format!(
@@ -2010,6 +2457,7 @@ pub fn export_svg(doc: &DiagramDocument) -> String {
             "diamond" => format!("<polygon points=\"{},{} {},{} {},{} {},{}\" fill=\"{}\" stroke=\"{}\"/>",
                                  s.center().x, s.y, s.x + s.width, s.center().y, s.center().x,
                                  s.y + s.height, s.x, s.center().y, s.fill, s.stroke),
+            "ink" => ink_svg_body(s),
             _ => format!("<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"{}\" stroke=\"{}\"/>",
                          s.x, s.y, s.width, s.height, s.fill, s.stroke),
         };
@@ -2060,6 +2508,45 @@ fn color_grid(ui: &mut egui::Ui) -> Option<String> {
         }
     });
     picked
+}
+
+fn pen_swatch(ui: &mut egui::Ui, hexv: &str, width: f32, highlighter: bool,
+              selected: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(52.0, 22.0),
+                                              egui::Sense::click());
+    let painter = ui.painter();
+    let col = color(hexv);
+    painter.rect_filled(rect, 3.0, egui::Color32::from_rgb(0xF7, 0xF7, 0xF7));
+    let border = if selected {
+        egui::Color32::from_rgb(0x1F, 0x6F, 0xD2)
+    } else {
+        egui::Color32::from_rgb(0xB0, 0xB0, 0xB0)
+    };
+    painter.rect_stroke(rect, 3.0,
+        egui::Stroke::new(if selected { 1.8 } else { 0.8 }, border));
+    let mid = rect.center().y;
+    let mut pts = Vec::new();
+    for i in 0..=14 {
+        let t = i as f32 / 14.0;
+        let x = rect.min.x + 4.0 + t * (rect.width() - 16.0);
+        let y = mid + (t * 6.2831 * 1.5).sin() * 3.0;
+        pts.push(egui::pos2(x, y));
+    }
+    if highlighter {
+        let band = egui::Color32::from_rgba_unmultiplied(
+            col.r(), col.g(), col.b(), 120);
+        painter.add(egui::Shape::line(pts.clone(), egui::Stroke::new(9.0, band)));
+    }
+    let wpx = (width * 1.1).clamp(1.0, 4.0);
+    painter.add(egui::Shape::line(pts, egui::Stroke::new(wpx, col)));
+    let tip = vec![
+        egui::pos2(rect.max.x - 2.0, rect.min.y + 3.0),
+        egui::pos2(rect.max.x - 10.0, rect.min.y + 10.0),
+        egui::pos2(rect.max.x - 3.0, rect.max.y - 3.0),
+    ];
+    painter.add(egui::Shape::convex_polygon(
+        tip, egui::Color32::from_rgb(0x8A, 0x8A, 0x8A), egui::Stroke::NONE));
+    resp.clicked()
 }
 
 impl DiagramApp {
@@ -3302,6 +3789,51 @@ fn open_file_default(path: &str) {
 #[cfg(test)]
 mod insert_tests {
     use super::*;
+
+    #[test]
+    fn seg_dist_basics() {
+        let a = egui::pos2(0.0, 0.0);
+        let b = egui::pos2(10.0, 0.0);
+        assert!((seg_dist(egui::pos2(5.0, 3.0), a, b) - 3.0).abs() < 0.01);
+        assert!((seg_dist(egui::pos2(-4.0, 0.0), a, b) - 4.0).abs() < 0.01);
+        assert!((seg_dist(egui::pos2(13.0, 4.0), a, b) - 5.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn ink_finish_and_erase() {
+        let mut app = DiagramApp::new();
+        app.pen_color = "#e81123".into();
+        app.pen_width = 3.5;
+        let pts = vec![egui::pos2(100.0, 100.0), egui::pos2(160.0, 120.0),
+                       egui::pos2(220.0, 100.0)];
+        app.finish_ink(pts);
+        {
+            let page = app.doc.page();
+            assert_eq!(page.shapes.len(), 1);
+            let sh = &page.shapes[0];
+            assert_eq!(sh.kind, "ink");
+            assert_eq!(ex_str(sh, "ink_color"), Some("#e81123"));
+            assert_eq!(ink_rel_points(sh).len(), 3);
+            assert!(sh.x <= 100.0 && sh.y <= 100.0);
+            assert!(sh.x + sh.width >= 220.0 && sh.y + sh.height >= 120.0);
+        }
+        let svg = export_svg(&app.doc);
+        assert!(svg.contains("<path"), "ink must export as a path: {svg}");
+        assert!(svg.contains("#e81123"));
+        app.erase_ink_at(egui::pos2(160.0, 400.0));
+        assert_eq!(app.doc.page().shapes.len(), 1);
+        app.erase_ink_at(egui::pos2(130.0, 110.0));
+        assert_eq!(app.doc.page().shapes.len(), 0);
+    }
+
+    #[test]
+    fn ai_b64_vectors() {
+        assert_eq!(ai::b64_encode(b""), "");
+        assert_eq!(ai::b64_encode(b"f"), "Zg==");
+        assert_eq!(ai::b64_encode(b"fo"), "Zm8=");
+        assert_eq!(ai::b64_encode(b"foo"), "Zm9v");
+        assert_eq!(ai::b64_encode(b"hello world"), "aGVsbG8gd29ybGQ=");
+    }
 
     #[test]
     fn b64_roundtrip() {

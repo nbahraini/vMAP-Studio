@@ -91,6 +91,13 @@ the second mode (top-left switch).
   and PDF vector paths; and DXF. Every import ends with a short
   compatibility report (approximated arcs, master-only geometry,
   macros noted but never executed).
+- **Draw tab (freehand ink)** — Visio-style Draw ribbon: Select,
+  Draw with Touch, Stroke Eraser and Lasso Select tools; a Pens gallery
+  (black/red/blue/green pens, grey pencil, yellow/cyan/green/magenta
+  highlighters) with Color and Thickness menus. Strokes are stored as
+  ink shapes in the document (they move, save and export to SVG as
+  paths), and **Ink to Text** converts selected handwriting to a text
+  box using Gemini vision (uses the same API key as AI Diagram).
 - **Mind maps** — topic tree with balanced layout, inline editing,
   Tab/Enter/Del shortcuts, drag to offset topics, JSON save/load.
 
