@@ -121,6 +121,13 @@ the second mode (top-left switch).
   unconnected shapes, duplicate text and overlaps, an Issues window and
   per-issue Ignore), and workflow tools: Import/Export of workflow JSON,
   Stage Outline and Create Workflow.
+- **Review tab** — Spelling with an embedded 370k-word English
+  dictionary and edit-distance suggestions, Thesaurus and Smart Lookup
+  (live, via the Datamuse word API), Check Accessibility (missing text
+  or alt text, tiny fonts, dark fills, missing document title), Language
+  (proofing language plus Translate Selection through Gemini), shape
+  Comments with a canvas badge and a comments pane, and Shape Reports
+  with CSV export.
 - **Mind maps** — topic tree with balanced layout, inline editing,
   Tab/Enter/Del shortcuts, drag to offset topics, JSON save/load.
 

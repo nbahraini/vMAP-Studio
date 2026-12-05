@@ -197,6 +197,15 @@ pub fn gemini_generate(prompt: &str, api_key: &str, model: &str) -> Result<Strin
     gemini_call(body, api_key, model)
 }
 
+pub fn translate_text(text: &str, target_lang: &str, api_key: &str,
+                      model: &str) -> Result<String, String> {
+    let body = serde_json::json!({
+        "contents": [{"parts": [{"text": format!(
+            "Translate the following text to {target_lang}. Return only the translation, with no quotes and no commentary.\n\n{text}")}]}]
+    });
+    gemini_call(body, api_key, model).map(|t| t.trim().to_string())
+}
+
 pub fn b64_encode(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();

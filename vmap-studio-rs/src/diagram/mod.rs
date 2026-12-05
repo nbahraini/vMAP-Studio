@@ -116,6 +116,54 @@ impl Issue {
     }
 }
 
+#[derive(Clone)]
+pub struct SpellIssue {
+    pub word: String,
+    pub page: usize,
+    pub shape_id: String,
+    pub suggestions: Vec<String>,
+}
+
+impl SpellIssue {
+    fn cloned_issue(&self) -> Option<SpellIssue> {
+        Some(self.clone())
+    }
+}
+
+pub struct LookupState {
+    pub kind: String,
+    pub query: String,
+    pub shape_id: Option<String>,
+    pub word: String,
+    pub busy: bool,
+    pub lines: Vec<String>,
+    pub choices: Vec<String>,
+}
+
+pub struct CommentEdit {
+    pub shape_id: String,
+    pub author: String,
+    pub text: String,
+}
+
+pub fn levenshtein(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    if a.is_empty() { return b.len(); }
+    if b.is_empty() { return a.len(); }
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur: Vec<usize> = vec![0; b.len() + 1];
+    for i in 1..=a.len() {
+        cur[0] = i;
+        for j in 1..=b.len() {
+            let cost = if a[i - 1] == b[j - 1] { 0 } else { 1 };
+            cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()]
+}
+
 pub struct DiagramApp {
     pub doc: DiagramDocument,
     masters: Vec<Master>,
@@ -204,6 +252,20 @@ pub struct DiagramApp {
     val_conn: bool,
     val_dup: bool,
     val_overlap: bool,
+    dict: Option<std::collections::HashSet<String>>,
+    spell_issues: Vec<SpellIssue>,
+    show_spelling: bool,
+    spell_ignore: std::collections::HashSet<String>,
+    lookup: Option<LookupState>,
+    lookup_rx: Option<std::sync::mpsc::Receiver<(String, Result<Vec<String>, String>)>>,
+    comment_edit: Option<CommentEdit>,
+    show_comments: bool,
+    show_report: bool,
+    proof_lang: String,
+    trans_queue: std::collections::VecDeque<String>,
+    trans_lang: String,
+    trans_rx: Option<std::sync::mpsc::Receiver<(String, Result<String, String>)>>,
+    trans_busy: bool,
 }
 
 const MASTERS_JSON: &str = include_str!("../../assets/masters.json");
@@ -254,6 +316,13 @@ impl DiagramApp {
             sd_new_key: String::new(), sd_new_val: String::new(),
             show_issues: false, issues: Vec::new(),
             val_text: true, val_conn: true, val_dup: true, val_overlap: true,
+            dict: None, spell_issues: Vec::new(), show_spelling: false,
+            spell_ignore: Default::default(),
+            lookup: None, lookup_rx: None,
+            comment_edit: None, show_comments: false, show_report: false,
+            proof_lang: "English (US)".into(),
+            trans_queue: Default::default(), trans_lang: String::new(),
+            trans_rx: None, trans_busy: false,
         }
     }
 
@@ -548,6 +617,8 @@ impl DiagramApp {
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         self.poll_ai();
         self.poll_ink();
+        self.poll_lookup();
+        self.poll_trans();
         if self.backstage.is_some() {
             egui::CentralPanel::default().show_inside(ui, |ui| self.backstage_ui(ui));
             self.dialogs(ui.ctx());
@@ -567,7 +638,7 @@ impl DiagramApp {
 
     fn ribbon(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            for tab in ["File", "Home", "Insert", "Draw", "Design", "Data", "Process", "View"] {
+            for tab in ["File", "Home", "Insert", "Draw", "Design", "Data", "Process", "Review", "View"] {
                 if ui.selectable_label(self.ribbon_tab == tab, tab).clicked() {
                     if tab == "File" {
                         self.backstage = Some(BackstageTab::Home);
@@ -1189,6 +1260,89 @@ impl DiagramApp {
                         });
                     });
                 }
+                "Review" => {
+                    ribbon_group(ui, "Proofing", |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.button("abc\nSpelling").clicked() {
+                                self.spell_check();
+                            }
+                            if ui.button("\u{1f5ce}\nThesaurus").clicked() {
+                                self.start_lookup("thesaurus");
+                            }
+                        });
+                    });
+                    ribbon_group(ui, "Insights", |ui| {
+                        if ui.button("\u{1f5ce}\nSmart Lookup").clicked() {
+                            self.start_lookup("smart");
+                        }
+                    });
+                    ribbon_group(ui, "Accessibility", |ui| {
+                        if ui.button("\u{1f5ce}\nCheck Accessibility").clicked() {
+                            self.check_accessibility();
+                        }
+                    });
+                    ribbon_group(ui, "Language", |ui| {
+                        ui.menu_button("\u{1f5ce}\nLanguage \u{25be}", |ui| {
+                            ui.label("Proofing language:");
+                            for lang in ["English (US)", "Deutsch", "Fran\u{e7}ais",
+                                         "\u{641}\u{627}\u{631}\u{633}\u{6cc}"] {
+                                if ui.selectable_label(self.proof_lang == lang, lang)
+                                    .clicked() {
+                                    self.proof_lang = lang.into();
+                                    ui.close_menu();
+                                }
+                            }
+                            ui.separator();
+                            ui.label("Translate selection to:");
+                            for lang in ["English", "Persian", "German", "French",
+                                         "Arabic"] {
+                                if ui.button(lang).clicked() {
+                                    self.translate_selection(lang);
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                    });
+                    ribbon_group(ui, "Comments", |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.button("\u{1f5ce}\nNew Comment").clicked() {
+                                if let Some(id) = self.selection.first().cloned() {
+                                    self.comment_edit = Some(CommentEdit {
+                                        shape_id: id, author: "Hassan".into(),
+                                        text: String::new(),
+                                    });
+                                } else {
+                                    self.status = "Select a shape to comment on.".into();
+                                }
+                            }
+                            ui.menu_button("Comments Pane \u{25be}", |ui| {
+                                if ui.button(if self.show_comments {
+                                    "Hide Comments Pane"
+                                } else {
+                                    "Show Comments Pane"
+                                }).clicked() {
+                                    self.show_comments = !self.show_comments;
+                                    ui.close_menu();
+                                }
+                                if ui.button("Delete all comments").clicked() {
+                                    for page in &mut self.doc.pages {
+                                        for sh in &mut page.shapes {
+                                            sh.extras.as_object_mut()
+                                                .map(|o| o.remove("comments"));
+                                        }
+                                    }
+                                    self.status = "All comments deleted.".into();
+                                    ui.close_menu();
+                                }
+                            });
+                        });
+                    });
+                    ribbon_group(ui, "Reports", |ui| {
+                        if ui.button("\u{1f5ce}\nShape Reports").clicked() {
+                            self.show_report = !self.show_report;
+                        }
+                    });
+                }
                 "View" => {
                     ui.checkbox(&mut self.show_grid, "Grid");
                     ui.checkbox(&mut self.show_rulers, "Rulers");
@@ -1529,6 +1683,23 @@ impl DiagramApp {
                          egui::pos2(bx, rect.max.y - 3.0)],
                         egui::Stroke::new(1.4, bar));
                 }
+            }
+        }
+        for sh in &page.shapes {
+            let comments = Self::shape_comments(sh);
+            if !comments.is_empty() && !hidden.contains(&sh.layer) {
+                let rect = shape_screen_rect(sh, origin, self.zoom);
+                let badge = egui::Rect::from_min_size(
+                    egui::pos2(rect.min.x + 2.0, rect.min.y + 2.0),
+                    egui::vec2(20.0, 15.0));
+                painter.rect_filled(badge, 3.0,
+                    egui::Color32::from_rgb(0xFF, 0xD9, 0x66));
+                painter.rect_stroke(badge, 3.0, egui::Stroke::new(
+                    0.8, egui::Color32::from_rgb(0xB7, 0x95, 0x0B)));
+                painter.text(badge.center(), egui::Align2::CENTER_CENTER,
+                             format!("{}", comments.len()),
+                             egui::FontId::proportional(9.0),
+                             egui::Color32::from_rgb(0x33, 0x33, 0x33));
             }
         }
         if self.show_dg {
@@ -3254,6 +3425,381 @@ impl DiagramApp {
         self.status = format!("Workflow page '{name}' created.");
     }
 
+    // ------------------------------------------------------------ review tab
+    fn ensure_dict(&mut self) {
+        if self.dict.is_none() {
+            const WORDS: &str = include_str!("../../assets/words.txt");
+            self.dict = Some(WORDS.lines().map(|w| w.trim().to_lowercase())
+                .filter(|w| !w.is_empty()).collect());
+        }
+    }
+
+    fn spell_suggest(&self, word: &str) -> Vec<String> {
+        let Some(dict) = &self.dict else { return Vec::new() };
+        let w = word.to_lowercase();
+        let chars: Vec<char> = w.chars().collect();
+        let mut found: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        let mut edits1: Vec<String> = Vec::new();
+        for i in 0..chars.len() {
+            let mut del = chars.clone();
+            del.remove(i);
+            edits1.push(del.into_iter().collect());
+            let mut rep: Vec<char> = chars.clone();
+            for c in 'a'..='z' {
+                rep[i] = c;
+                edits1.push(rep.iter().collect());
+            }
+            if i + 1 < chars.len() {
+                let mut sw = chars.clone();
+                sw.swap(i, i + 1);
+                edits1.push(sw.into_iter().collect());
+            }
+        }
+        for i in 0..=chars.len() {
+            for c in 'a'..='z' {
+                let mut ins = chars.clone();
+                ins.insert(i, c);
+                edits1.push(ins.into_iter().collect());
+            }
+        }
+        for cand in &edits1 {
+            if dict.contains(cand) {
+                found.insert(cand.clone(), 1);
+            }
+        }
+        if found.len() < 3 {
+            for cand in &edits1 {
+                let cc: Vec<char> = cand.chars().collect();
+                for i in 0..cc.len() {
+                    let mut del = cc.clone();
+                    del.remove(i);
+                    let d: String = del.into_iter().collect();
+                    if dict.contains(&d) {
+                        found.entry(d).or_insert(2);
+                    }
+                }
+            }
+        }
+        let mut out: Vec<(usize, String)> = found.into_iter()
+            .map(|(cand, _)| (levenshtein(&w, &cand), cand)).collect();
+        out.sort();
+        out.into_iter().take(5).map(|(_, cand)| cand).collect()
+    }
+
+    fn spell_check(&mut self) {
+        if !self.proof_lang.starts_with("English") {
+            self.report = vec![format!(
+                "Proofing language is {} — only the English dictionary is installed.",
+                self.proof_lang)];
+            self.report_open = true;
+            return;
+        }
+        self.ensure_dict();
+        let dict = self.dict.clone().unwrap_or_default();
+        let mut issues: Vec<SpellIssue> = Vec::new();
+        for (pi, page) in self.doc.pages.iter().enumerate() {
+            for sh in &page.shapes {
+                let mut seen: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                for token in sh.text.split(|c: char| !(c.is_alphabetic() || c == '\'')) {
+                    let word = token.trim_matches('\'');
+                    if word.len() < 2 || !word.chars().all(|c| c.is_alphabetic() || c == '\'') {
+                        continue;
+                    }
+                    let lower = word.to_lowercase();
+                    if seen.contains(&lower) { continue; }
+                    seen.insert(lower.clone());
+                    if dict.contains(&lower) || self.spell_ignore.contains(&lower) {
+                        continue;
+                    }
+                    // possessive/plural fallback: strip trailing 's or s
+                    let stem = lower.strip_suffix("'s").or_else(|| lower.strip_suffix('s'))
+                        .unwrap_or(&lower);
+                    if dict.contains(stem) { continue; }
+                    issues.push(SpellIssue {
+                        word: word.to_string(), page: pi,
+                        shape_id: sh.id.clone(), suggestions: Vec::new(),
+                    });
+                }
+            }
+        }
+        for issue in &mut issues {
+            issue.suggestions = self.spell_suggest(&issue.word);
+        }
+        let n = issues.len();
+        self.spell_issues = issues;
+        self.show_spelling = true;
+        self.status = if n == 0 {
+            "Spelling check complete: no errors found.".into()
+        } else {
+            format!("Spelling check complete: {n} possible error(s).")
+        };
+    }
+
+    fn check_accessibility(&mut self) {
+        let mut issues: Vec<Issue> = Vec::new();
+        if self.doc.title == "Untitled Diagram" {
+            issues.push(Issue { page: 0, shape_id: String::new(),
+                rule: "accessibility".into(),
+                message: "Document has no title (still 'Untitled Diagram')".into() });
+        }
+        for (pi, page) in self.doc.pages.iter().enumerate() {
+            for sh in &page.shapes {
+                if matches!(sh.kind.as_str(), "connector" | "ink") { continue; }
+                let tip = ex_str(sh, "screentip").unwrap_or("");
+                if sh.text.trim().is_empty() && tip.is_empty() {
+                    issues.push(Issue { page: pi, shape_id: sh.id.clone(),
+                        rule: "accessibility".into(),
+                        message: format!("{} shape has no text and no ScreenTip (alt text)",
+                            if sh.name.is_empty() { sh.kind.clone() } else { sh.name.clone() }) });
+                }
+                if sh.font_size < 8.0 && !sh.text.trim().is_empty() {
+                    issues.push(Issue { page: pi, shape_id: sh.id.clone(),
+                        rule: "accessibility".into(),
+                        message: format!("Text in '{}' is {} pt — very small",
+                            sh.text.trim(), sh.font_size) });
+                }
+                if sh.kind != "text" && !sh.fill.is_empty() && sh.fill != "none" {
+                    let c = color(&sh.fill);
+                    let lum = 0.2126 * c.r() as f32 + 0.7152 * c.g() as f32
+                        + 0.0722 * c.b() as f32;
+                    if lum < 70.0 {
+                        issues.push(Issue { page: pi, shape_id: sh.id.clone(),
+                            rule: "accessibility".into(),
+                            message: format!("'{}' has a dark fill — shape text is drawn dark and may be hard to read",
+                                if sh.text.trim().is_empty() { "Shape" } else { sh.text.trim() }) });
+                    }
+                }
+            }
+        }
+        let n = issues.len();
+        self.issues = issues;
+        self.show_issues = true;
+        self.status = if n == 0 {
+            "Accessibility check complete: no issues found.".into()
+        } else {
+            format!("Accessibility check complete: {n} issue(s) found.")
+        };
+    }
+
+    fn url_encode(text: &str) -> String {
+        let mut out = String::new();
+        for b in text.bytes() {
+            match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' => {
+                    out.push(b as char)
+                }
+                _ => out.push_str(&format!("%{b:02X}")),
+            }
+        }
+        out
+    }
+
+    fn start_lookup(&mut self, kind: &str) {
+        let (query, shape_id, word) = match self.doc.page().shapes.iter()
+            .find(|sh| self.selection.contains(&sh.id) && !sh.text.trim().is_empty()) {
+            Some(sh) => {
+                let w = sh.text.split_whitespace().next().unwrap_or("").to_string();
+                (w.clone(), Some(sh.id.clone()), w)
+            }
+            None => (String::new(), None, String::new()),
+        };
+        self.lookup = Some(LookupState {
+            kind: kind.into(), query: query.clone(), shape_id, word,
+            busy: false, lines: Vec::new(), choices: Vec::new(),
+        });
+        if !query.is_empty() {
+            self.run_lookup();
+        }
+    }
+
+    fn run_lookup(&mut self) {
+        let Some(state) = &self.lookup else { return };
+        let kind = state.kind.clone();
+        let query = state.query.trim().to_string();
+        if query.is_empty() { return; }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.lookup_rx = Some(rx);
+        if let Some(st) = &mut self.lookup {
+            st.busy = true;
+            st.lines = vec!["Looking up…".into()];
+            st.choices = Vec::new();
+        }
+        std::thread::spawn(move || {
+            let enc = Self::url_encode(&query);
+            let fetch = |url: String| -> Result<serde_json::Value, String> {
+                let client = reqwest::blocking::Client::builder()
+                    .timeout(std::time::Duration::from_secs(20))
+                    .build().map_err(|e| e.to_string())?;
+                let text = client.get(&url).send().map_err(|e| e.to_string())?
+                    .text().map_err(|e| e.to_string())?;
+                serde_json::from_str(&text).map_err(|e| e.to_string())
+            };
+            let result: Result<Vec<String>, String> = (|| {
+                if kind == "thesaurus" {
+                    let v = fetch(format!(
+                        "https://api.datamuse.com/words?rel_syn={enc}&max=24"))?;
+                    let words: Vec<String> = v.as_array().map(|a| a.iter()
+                        .filter_map(|x| x.get("word").and_then(|w| w.as_str())
+                            .map(|w| w.to_string()))
+                        .collect()).unwrap_or_default();
+                    Ok(words)
+                } else {
+                    let mut lines: Vec<String> = Vec::new();
+                    let defs = fetch(format!(
+                        "https://api.datamuse.com/words?sp={enc}&md=d&max=1"))?;
+                    if let Some(first) = defs.as_array().and_then(|a| a.first()) {
+                        if let Some(ds) = first.get("defs").and_then(|d| d.as_array()) {
+                            for d in ds.iter().take(4) {
+                                if let Some(t) = d.as_str() {
+                                    lines.push(t.replace('\t', ". "));
+                                }
+                            }
+                        }
+                    }
+                    if lines.is_empty() {
+                        lines.push("No definition found.".into());
+                    }
+                    let rel = fetch(format!(
+                        "https://api.datamuse.com/words?ml={enc}&max=18"))?;
+                    let words: Vec<String> = rel.as_array().map(|a| a.iter()
+                        .filter_map(|x| x.get("word").and_then(|w| w.as_str())
+                            .map(|w| w.to_string()))
+                        .collect()).unwrap_or_default();
+                    lines.push("\u{1}".to_string()); // separator marker
+                    lines.extend(words);
+                    Ok(lines)
+                }
+            })();
+            let _ = tx.send((kind, result));
+        });
+    }
+
+    fn poll_lookup(&mut self) {
+        let Some(rx) = &self.lookup_rx else { return };
+        let Ok((kind, result)) = rx.try_recv() else { return };
+        self.lookup_rx = None;
+        let Some(state) = &mut self.lookup else { return };
+        if state.kind != kind { return; }
+        state.busy = false;
+        match result {
+            Ok(mut items) => {
+                if kind == "thesaurus" {
+                    if items.is_empty() {
+                        state.lines = vec!["No synonyms found.".into()];
+                    } else {
+                        state.lines = vec!["Synonyms — click one to replace the word in the shape:".into()];
+                    }
+                    state.choices = items;
+                } else {
+                    let pos = items.iter().position(|l| l == "\u{1}");
+                    if let Some(pos) = pos {
+                        state.choices = items.split_off(pos + 1);
+                        items.truncate(pos);
+                    }
+                    state.lines = items;
+                }
+            }
+            Err(e) => {
+                state.lines = vec![format!("Lookup failed (needs internet): {e}")];
+            }
+        }
+    }
+
+    fn translate_selection(&mut self, lang: &str) {
+        if self.ai_key.is_empty() {
+            self.report = vec![
+                "Translation uses the Gemini key from the AI Diagram feature.".into(),
+                "Add your key there first (Home tab → AI Diagram).".into()];
+            self.report_open = true;
+            return;
+        }
+        let ids: Vec<String> = self.selection.iter().filter(|id| {
+            self.doc.pages.iter().any(|p| p.shapes.iter()
+                .any(|sh| &sh.id == *id && !sh.text.trim().is_empty()))
+        }).cloned().collect();
+        if ids.is_empty() {
+            self.status = "Select shape(s) with text to translate.".into();
+            return;
+        }
+        self.trans_queue = ids.into();
+        self.trans_lang = lang.to_string();
+        self.status = format!("Translating selection to {lang}…");
+    }
+
+    fn poll_trans(&mut self) {
+        if let Some(rx) = &self.trans_rx {
+            match rx.try_recv() {
+                Ok((id, Ok(text))) => {
+                    self.trans_rx = None;
+                    self.trans_busy = false;
+                    for page in &mut self.doc.pages {
+                        if let Some(sh) = page.shapes.iter_mut()
+                            .find(|x| x.id == id) {
+                            sh.text = text.clone();
+                        }
+                    }
+                }
+                Ok((_, Err(e))) => {
+                    self.trans_rx = None;
+                    self.trans_busy = false;
+                    self.status = format!("Translation failed: {e}");
+                    self.trans_queue.clear();
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(_) => {
+                    self.trans_rx = None;
+                    self.trans_busy = false;
+                }
+            }
+        }
+        if !self.trans_busy {
+            if let Some(id) = self.trans_queue.pop_front() {
+                let text = self.doc.pages.iter()
+                    .find_map(|p| p.shapes.iter().find(|sh| sh.id == id))
+                    .map(|sh| sh.text.clone()).unwrap_or_default();
+                if text.trim().is_empty() { return; }
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.trans_rx = Some(rx);
+                self.trans_busy = true;
+                let key = self.ai_key.clone();
+                let lang = self.trans_lang.clone();
+                let id2 = id.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send((id2, ai::translate_text(
+                        &text, &lang, &key, ai::DEFAULT_MODEL)));
+                });
+            } else if self.trans_rx.is_none() && self.trans_lang.is_empty() == false
+                && self.status.contains("Translating") {
+                self.status = "Translation complete.".into();
+                self.trans_lang = String::new();
+            }
+        }
+    }
+
+    fn shape_comments(shape: &Shape) -> Vec<(String, String)> {
+        shape.extras.get("comments").and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|c| {
+                Some((c.get("author").and_then(|v| v.as_str())?.to_string(),
+                      c.get("text").and_then(|v| v.as_str())?.to_string()))
+            }).collect())
+            .unwrap_or_default()
+    }
+
+    fn add_comment(&mut self, shape_id: &str, author: &str, text: &str) {
+        for page in &mut self.doc.pages {
+            if let Some(sh) = page.shapes.iter_mut().find(|x| x.id == shape_id) {
+                let mut comments = Self::shape_comments(sh);
+                comments.push((author.to_string(), text.to_string()));
+                let arr: Vec<serde_json::Value> = comments.iter()
+                    .map(|(a, t)| serde_json::json!({"author": a, "text": t}))
+                    .collect();
+                set_ex(sh, "comments", serde_json::json!(arr));
+            }
+        }
+    }
+
     // ------------------------------------------------------------ dialogs
     fn poll_ai(&mut self) {
         if let Some(rx) = &self.ai_rx {
@@ -3574,6 +4120,287 @@ impl DiagramApp {
         }
     }
 
+    fn review_windows(&mut self, ctx: &egui::Context) {
+        // ---------- Spelling ----------
+        if self.show_spelling {
+            let mut open = true;
+            let mut replace: Option<(usize, String)> = None;
+            let mut ignore: Option<String> = None;
+            let mut goto: Option<(usize, String)> = None;
+            egui::Window::new("Spelling").open(&mut open)
+                .resizable(true).default_size([480.0, 340.0]).show(ctx, |ui| {
+                if self.spell_issues.is_empty() {
+                    ui.label("No spelling errors. \u{2713}");
+                }
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    for (i, issue) in self.spell_issues.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            if ui.button(egui::RichText::new(&issue.word).strong())
+                                .clicked() {
+                                goto = Some((issue.page, issue.shape_id.clone()));
+                            }
+                            for sug in &issue.suggestions {
+                                if ui.button(sug).clicked() {
+                                    replace = Some((i, sug.clone()));
+                                }
+                            }
+                            if ui.button("Ignore").clicked() {
+                                ignore = Some(issue.word.clone());
+                            }
+                        });
+                    }
+                });
+                ui.separator();
+                ui.label("Click a word to jump to its shape; click a suggestion to replace it.");
+            });
+            self.show_spelling = open;
+            if let Some((page, id)) = goto {
+                if page < self.doc.pages.len() {
+                    self.doc.current = page;
+                    self.selection = vec![id];
+                    self.zoom = 0.0;
+                }
+            }
+            if let Some(word) = ignore {
+                self.spell_ignore.insert(word.to_lowercase());
+                self.spell_issues.retain(|i| i.word != word);
+            }
+            if let Some((idx, sug)) = replace {
+                if let Some(issue) = self.spell_issues.get(idx).cloned() {
+                    for page in &mut self.doc.pages {
+                        if let Some(sh) = page.shapes.iter_mut()
+                            .find(|x| x.id == issue.shape_id) {
+                            if let Some(pos) = sh.text.find(&issue.word) {
+                                sh.text.replace_range(
+                                    pos..pos + issue.word.len(), &sug);
+                            }
+                        }
+                    }
+                    self.spell_issues.remove(idx);
+                }
+            }
+        }
+        // ---------- Lookup (Thesaurus / Smart Lookup) ----------
+        if let Some(mut state) = self.lookup.take() {
+            let mut open = true;
+            let mut run = false;
+            let mut replace_with: Option<String> = None;
+            let mut new_query: Option<String> = None;
+            let title = if state.kind == "thesaurus" {
+                "Thesaurus"
+            } else {
+                "Smart Lookup"
+            };
+            egui::Window::new(title).open(&mut open)
+                .resizable(true).default_size([400.0, 340.0]).show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Word:");
+                    let resp = ui.text_edit_singleline(&mut state.query);
+                    if (resp.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                        || ui.button("Look up").clicked() {
+                        run = true;
+                    }
+                });
+                ui.separator();
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    for line in &state.lines {
+                        ui.label(line);
+                    }
+                    if state.kind == "smart" && !state.choices.is_empty() {
+                        ui.label(egui::RichText::new("Related:").strong());
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        for choice in &state.choices {
+                            if ui.button(choice).clicked() {
+                                if state.kind == "thesaurus" {
+                                    replace_with = Some(choice.clone());
+                                } else {
+                                    new_query = Some(choice.clone());
+                                }
+                            }
+                        }
+                    });
+                });
+            });
+            if run {
+                state.word = state.query.clone();
+                self.lookup = Some(state);
+                self.run_lookup();
+            } else if open {
+                if let Some(syn) = replace_with {
+                    if let (Some(id), word) = (&state.shape_id, state.word.clone()) {
+                        for page in &mut self.doc.pages {
+                            if let Some(sh) = page.shapes.iter_mut()
+                                .find(|x| &x.id == id) {
+                                if let Some(pos) = sh.text.find(&word) {
+                                    sh.text.replace_range(pos..pos + word.len(), &syn);
+                                }
+                            }
+                        }
+                        self.status = format!("Replaced '{word}' with '{syn}'.");
+                    }
+                }
+                if let Some(q) = new_query {
+                    state.query = q;
+                    state.word = state.query.clone();
+                    self.lookup = Some(state);
+                    self.run_lookup();
+                } else {
+                    self.lookup = Some(state);
+                }
+            }
+        }
+        // ---------- Comment editor ----------
+        if let Some(mut ce) = self.comment_edit.take() {
+            let mut open = true;
+            let mut save = false;
+            let mut cancel = false;
+            egui::Window::new("New Comment").open(&mut open)
+                .resizable(true).default_size([380.0, 260.0]).show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Author:");
+                    ui.text_edit_singleline(&mut ce.author);
+                });
+                ui.label("Comment:");
+                ui.add(egui::TextEdit::multiline(&mut ce.text)
+                    .desired_rows(5).desired_width(f32::INFINITY));
+                ui.horizontal(|ui| {
+                    if ui.button("Save comment").clicked() { save = true; }
+                    if ui.button("Cancel").clicked() { cancel = true; }
+                });
+            });
+            if save && !ce.text.trim().is_empty() {
+                self.add_comment(&ce.shape_id.clone(), &ce.author.clone(),
+                                 &ce.text.clone());
+                self.status = "Comment added.".into();
+            } else if !cancel && open {
+                self.comment_edit = Some(ce);
+            }
+        }
+        // ---------- Comments pane ----------
+        if self.show_comments {
+            let mut open = true;
+            let mut goto: Option<(usize, String)> = None;
+            let mut delete: Option<(String, usize)> = None;
+            egui::Window::new("Comments").open(&mut open)
+                .resizable(true).default_size([440.0, 340.0]).show(ctx, |ui| {
+                let mut any = false;
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    for (pi, page) in self.doc.pages.iter().enumerate() {
+                        for sh in &page.shapes {
+                            let comments = Self::shape_comments(sh);
+                            if comments.is_empty() { continue; }
+                            any = true;
+                            let snippet: String = sh.text.chars().take(28).collect();
+                            if ui.button(format!("{} — {}",
+                                                 page.name,
+                                                 if snippet.is_empty() {
+                                                     "(no text)".into()
+                                                 } else { snippet })).clicked() {
+                                goto = Some((pi, sh.id.clone()));
+                            }
+                            for (ci, (author, text)) in comments.iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    ui.label(format!("{author}: {text}"));
+                                    if ui.button("\u{2715}").clicked() {
+                                        delete = Some((sh.id.clone(), ci));
+                                    }
+                                });
+                            }
+                            ui.separator();
+                        }
+                    }
+                });
+                if !any {
+                    ui.label("No comments yet. Select a shape and use New Comment.");
+                }
+            });
+            self.show_comments = open;
+            if let Some((page, id)) = goto {
+                if page < self.doc.pages.len() {
+                    self.doc.current = page;
+                    self.selection = vec![id];
+                    self.zoom = 0.0;
+                }
+            }
+            if let Some((shape_id, idx)) = delete {
+                for page in &mut self.doc.pages {
+                    if let Some(sh) = page.shapes.iter_mut()
+                        .find(|x| x.id == shape_id) {
+                        let mut comments = Self::shape_comments(sh);
+                        if idx < comments.len() {
+                            comments.remove(idx);
+                        }
+                        let arr: Vec<serde_json::Value> = comments.iter()
+                            .map(|(a, t)| serde_json::json!({"author": a, "text": t}))
+                            .collect();
+                        set_ex(sh, "comments", serde_json::json!(arr));
+                    }
+                }
+            }
+        }
+        // ---------- Shape Reports ----------
+        if self.show_report {
+            let mut open = true;
+            egui::Window::new("Shape Reports").open(&mut open)
+                .resizable(true).default_size([640.0, 400.0]).show(ctx, |ui| {
+                let total_shapes: usize = self.doc.pages.iter()
+                    .map(|p| p.shapes.len()).sum();
+                let total_conns: usize = self.doc.pages.iter()
+                    .map(|p| p.connectors.len()).sum();
+                ui.label(format!("{} page(s) · {} shape(s) · {} connector(s)",
+                                 self.doc.pages.len(), total_shapes, total_conns));
+                ui.separator();
+                egui::ScrollArea::both().show(ui, |ui| {
+                    egui::Grid::new("shape-report").striped(true).show(ui, |ui| {
+                        for h in ["Page", "Shape", "Text", "X", "Y", "W", "H"] {
+                            ui.label(egui::RichText::new(h).strong());
+                        }
+                        ui.end_row();
+                        let mut count = 0;
+                        for page in &self.doc.pages {
+                            for sh in &page.shapes {
+                                if count >= 300 { break; }
+                                count += 1;
+                                ui.label(&page.name);
+                                ui.label(if sh.name.is_empty() {
+                                    sh.kind.clone()
+                                } else {
+                                    sh.name.clone()
+                                });
+                                let t: String = sh.text.chars().take(30).collect();
+                                ui.label(t);
+                                ui.label(format!("{:.0}", sh.x));
+                                ui.label(format!("{:.0}", sh.y));
+                                ui.label(format!("{:.0}", sh.width));
+                                ui.label(format!("{:.0}", sh.height));
+                                ui.end_row();
+                            }
+                        }
+                    });
+                });
+                ui.separator();
+                if ui.button("Export as CSV").clicked() {
+                    let mut csv = String::from("Page,Shape,Text,X,Y,W,H\n");
+                    for page in &self.doc.pages {
+                        for sh in &page.shapes {
+                            let esc = |v: &str| format!("\"{}\"",
+                                v.replace('"', "\"\""));
+                            csv.push_str(&format!("{},{},{},{:.0},{:.0},{:.0},{:.0}\n",
+                                esc(&page.name),
+                                esc(if sh.name.is_empty() { &sh.kind } else { &sh.name }),
+                                esc(&sh.text), sh.x, sh.y, sh.width, sh.height));
+                        }
+                    }
+                    self.export_text = csv;
+                    self.export_open = true;
+                }
+            });
+            self.show_report = open;
+        }
+    }
+
     fn dialogs(&mut self, ctx: &egui::Context) {
         if self.ai_open {
             let mut open = self.ai_open;
@@ -3616,6 +4443,7 @@ impl DiagramApp {
         self.chart_editor_window(ctx);
         self.data_windows(ctx);
         self.process_windows(ctx);
+        self.review_windows(ctx);
         if self.icons_open {
             let mut open = self.icons_open;
             let mut picked: Option<Master> = None;
@@ -5918,6 +6746,34 @@ mod insert_tests {
         app.workflow_export();
         assert!(app.export_text.contains("Approve"));
         assert!(app.export_text.contains("\"steps\""));
+    }
+
+    #[test]
+    fn review_spelling_comments_accessibility() {
+        let mut app = DiagramApp::new();
+        let a = t_shape(&mut app, "rect", 50.0, 50.0);
+        app.doc.page_mut().shapes.iter_mut().find(|x| x.id == a)
+            .unwrap().text = "The pump is runing fast".into();
+        app.spell_check();
+        let issue = app.spell_issues.iter().find(|i| i.word == "runing")
+            .expect("runing should be flagged");
+        assert!(issue.suggestions.contains(&"running".to_string()),
+                "suggestions: {:?}", issue.suggestions);
+        assert!(app.spell_issues.iter().all(|i| i.word != "pump"));
+        // comments
+        app.add_comment(&a, "Hassan", "Check this pump");
+        app.add_comment(&a, "Hassan", "Second note");
+        let sh = app.doc.page().shape(&a).unwrap();
+        assert_eq!(DiagramApp::shape_comments(sh).len(), 2);
+        // accessibility: dark fill + missing text/tip on a fresh shape
+        let b = t_shape(&mut app, "rect", 300.0, 50.0);
+        app.doc.page_mut().shapes.iter_mut().find(|x| x.id == b)
+            .unwrap().fill = "#101010".into();
+        app.check_accessibility();
+        let msgs: Vec<&str> = app.issues.iter().map(|i| i.message.as_str()).collect();
+        assert!(msgs.iter().any(|m| m.contains("dark fill")), "{msgs:?}");
+        assert!(msgs.iter().any(|m| m.contains("no text and no ScreenTip")),
+                "{msgs:?}");
     }
 
     #[test]
