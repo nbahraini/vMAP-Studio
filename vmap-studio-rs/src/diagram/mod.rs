@@ -88,6 +88,21 @@ fn apply_style(shape: &mut Shape, style: &StyleAttrs) {
     set_ex(shape, "strike", serde_json::json!(style.strike));
 }
 
+pub struct CustomImport {
+    path: String,
+    name: String,
+    columns: Vec<String>,
+    rows: Vec<Vec<String>>,
+    key_idx: usize,
+}
+
+pub struct DgConfig {
+    shape_ids: Vec<String>,
+    kind: String,
+    field: String,
+    icon: String,
+}
+
 pub struct DiagramApp {
     pub doc: DiagramDocument,
     masters: Vec<Master>,
@@ -161,6 +176,15 @@ pub struct DiagramApp {
     ink_targets: Vec<String>,
     theme_idx: usize,
     theme_variant: usize,
+    show_shape_data: bool,
+    show_ext_data: bool,
+    show_dg: bool,
+    dg_position: String,
+    active_source: Option<String>,
+    custom_import: Option<CustomImport>,
+    dg_config: Option<DgConfig>,
+    sd_new_key: String,
+    sd_new_val: String,
 }
 
 const MASTERS_JSON: &str = include_str!("../../assets/masters.json");
@@ -205,6 +229,10 @@ impl DiagramApp {
             pen_highlighter: false,
             ink_rx: None, ink_busy: false, ink_targets: Vec::new(),
             theme_idx: 0, theme_variant: 0,
+            show_shape_data: false, show_ext_data: false, show_dg: true,
+            dg_position: "bottom".into(), active_source: None,
+            custom_import: None, dg_config: None,
+            sd_new_key: String::new(), sd_new_val: String::new(),
         }
     }
 
@@ -518,7 +546,7 @@ impl DiagramApp {
 
     fn ribbon(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            for tab in ["File", "Home", "Insert", "Draw", "Design", "View"] {
+            for tab in ["File", "Home", "Insert", "Draw", "Design", "Data", "View"] {
                 if ui.selectable_label(self.ribbon_tab == tab, tab).clicked() {
                     if tab == "File" {
                         self.backstage = Some(BackstageTab::Home);
@@ -954,6 +982,114 @@ impl DiagramApp {
                         });
                     });
                 }
+                "Data" => {
+                    ribbon_group(ui, "External Data", |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.button("\u{1f5ce}\nQuick Import").clicked() {
+                                self.quick_import_data();
+                            }
+                            if ui.button("\u{1f5ce}\nCustom Import").clicked() {
+                                self.custom_import_start();
+                            }
+                            ui.menu_button("\u{1f5ce}\nRefresh All \u{25be}", |ui| {
+                                if ui.button("Refresh All").clicked() {
+                                    self.refresh_all_data();
+                                    ui.close_menu();
+                                }
+                                if ui.button("Remove all data sources").clicked() {
+                                    self.set_data_sources(Vec::new());
+                                    self.active_source = None;
+                                    self.status = "Data sources removed (shape data kept).".into();
+                                    ui.close_menu();
+                                }
+                            });
+                        });
+                    });
+                    ribbon_group(ui, "Data Graphics", |ui| {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    for (kind, label) in [
+                                        ("none", "None"), ("databar", "Data Bar"),
+                                        ("callout", "Callout"), ("colorby", "Color By"),
+                                        ("phone", "Phone"), ("mail", "Mail"),
+                                    ] {
+                                        ui.vertical(|ui| {
+                                            if dg_tile(ui, kind) {
+                                                self.dg_gallery_clicked(kind);
+                                            }
+                                            ui.label(egui::RichText::new(label).small());
+                                        });
+                                    }
+                                });
+                            });
+                            ui.vertical(|ui| {
+                                ui.menu_button("Position \u{25be}", |ui| {
+                                    for pos in ["top", "bottom", "left", "right"] {
+                                        if ui.selectable_label(
+                                            self.dg_position == pos, pos).clicked() {
+                                            self.dg_position = pos.into();
+                                            ui.close_menu();
+                                        }
+                                    }
+                                });
+                                if ui.button("Configure").clicked() {
+                                    self.dg_configure_clicked();
+                                }
+                                if ui.button("Auto Space").clicked() {
+                                    self.auto_space_selected();
+                                }
+                            });
+                        });
+                    });
+                    ribbon_group(ui, "Display Data", |ui| {
+                        ui.menu_button("\u{1f5ce}\nInsert Legend \u{25be}", |ui| {
+                            if ui.button("Color-by legend").clicked() {
+                                self.insert_legend("colorby");
+                                ui.close_menu();
+                            }
+                            if ui.button("Data summary").clicked() {
+                                self.insert_legend("summary");
+                                ui.close_menu();
+                            }
+                        });
+                    });
+                    ribbon_group(ui, "Show/Hide", |ui| {
+                        ui.vertical(|ui| {
+                            ui.checkbox(&mut self.show_shape_data, "Shape Data Window");
+                            ui.checkbox(&mut self.show_ext_data, "External Data Window");
+                            ui.checkbox(&mut self.show_dg, "Data Graphic Fields");
+                        });
+                    });
+                    ribbon_group(ui, "Advanced Data Linking", |ui| {
+                        ui.horizontal(|ui| {
+                            let has_src = !self.data_sources().is_empty();
+                            if ui.add_enabled(has_src,
+                                              egui::Button::new("\u{1f5ce}\nLink Data")).clicked() {
+                                self.link_data_clicked();
+                            }
+                            ui.menu_button("\u{1f5ce}\nAdvanced Data Graphics \u{25be}", |ui| {
+                                if ui.button("Data bars \u{2014} all linked shapes").clicked() {
+                                    self.dg_apply_all("databar");
+                                    ui.close_menu();
+                                }
+                                if ui.button("Color by key \u{2014} all linked shapes").clicked() {
+                                    self.dg_apply_all("colorby");
+                                    ui.close_menu();
+                                }
+                                if ui.button("Callouts \u{2014} all linked shapes").clicked() {
+                                    self.dg_apply_all("callout");
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui.button("Remove all data graphics").clicked() {
+                                    self.dg_remove_all();
+                                    ui.close_menu();
+                                }
+                            });
+                        });
+                    });
+                }
                 "View" => {
                     ui.checkbox(&mut self.show_grid, "Grid");
                     ui.checkbox(&mut self.show_rulers, "Rulers");
@@ -1280,6 +1416,102 @@ impl DiagramApp {
                                          egui::Stroke::new(1.2, ink));
                     painter.line_segment([c + egui::vec2(-4.0, 4.0), c + egui::vec2(4.0, -4.0)],
                                          egui::Stroke::new(1.2, ink));
+                }
+            }
+        }
+        if self.show_dg {
+            let mut maxima: std::collections::HashMap<String, f32> =
+                std::collections::HashMap::new();
+            for sh in &page.shapes {
+                if let Some(dg) = sh.extras.get("dg") {
+                    if dg.get("type").and_then(|v| v.as_str()) == Some("databar") {
+                        let f = dg.get("field").and_then(|v| v.as_str())
+                            .unwrap_or("").to_string();
+                        let v = Self::shape_data_map(sh).get(&f)
+                            .and_then(|x| x.parse::<f32>().ok()).unwrap_or(0.0);
+                        let e = maxima.entry(f).or_insert(0.0);
+                        if v > *e { *e = v; }
+                    }
+                }
+            }
+            for sh in &page.shapes {
+                let Some(dg) = sh.extras.get("dg") else { continue };
+                if hidden.contains(&sh.layer) { continue; }
+                let dtype = dg.get("type").and_then(|v| v.as_str())
+                    .unwrap_or("").to_string();
+                let dfield = dg.get("field").and_then(|v| v.as_str())
+                    .unwrap_or("").to_string();
+                let data = Self::shape_data_map(sh);
+                let value = data.get(&dfield).cloned().unwrap_or_default();
+                let rect = shape_screen_rect(sh, origin, self.zoom);
+                match dtype.as_str() {
+                    "databar" => {
+                        let max = maxima.get(&dfield).copied().unwrap_or(0.0);
+                        let v = value.parse::<f32>().unwrap_or(0.0);
+                        let frac = if max > 0.0 { (v / max).clamp(0.0, 1.0) } else { 0.0 };
+                        let track = egui::Rect::from_min_size(
+                            egui::pos2(rect.min.x, rect.max.y + 3.0 * self.zoom),
+                            egui::vec2(rect.width(), 7.0 * self.zoom));
+                        painter.rect_filled(track, 2.0,
+                            egui::Color32::from_rgb(0xDD, 0xDD, 0xDD));
+                        let fillr = egui::Rect::from_min_size(
+                            track.min, egui::vec2(track.width() * frac, track.height()));
+                        painter.rect_filled(fillr, 2.0,
+                            egui::Color32::from_rgb(0x2E, 0x75, 0xB6));
+                        painter.text(
+                            egui::pos2(rect.min.x, track.max.y + 2.0),
+                            egui::Align2::LEFT_TOP,
+                            format!("{dfield}: {value}"),
+                            egui::FontId::proportional(9.5),
+                            egui::Color32::from_rgb(0x33, 0x33, 0x33));
+                    }
+                    "colorby" => {
+                        if !value.is_empty() {
+                            let col = color(category_color(&value));
+                            let fill = egui::Color32::from_rgba_unmultiplied(
+                                col.r(), col.g(), col.b(), 70);
+                            painter.rect_filled(rect, 0.0, fill);
+                            painter.rect_stroke(rect, 0.0,
+                                egui::Stroke::new(1.8, col));
+                        }
+                    }
+                    "callout" => {
+                        if !dfield.is_empty() {
+                            let text = format!("{dfield}: {value}");
+                            let w = (text.len() as f32 * 5.6 + 12.0)
+                                .min(240.0);
+                            let h = 17.0;
+                            let c = match self.dg_position.as_str() {
+                                "top" => egui::pos2(rect.center().x - w / 2.0,
+                                                    rect.min.y - h - 4.0),
+                                "left" => egui::pos2(rect.min.x - w - 4.0,
+                                                     rect.center().y - h / 2.0),
+                                "right" => egui::pos2(rect.max.x + 4.0,
+                                                      rect.center().y - h / 2.0),
+                                _ => egui::pos2(rect.center().x - w / 2.0,
+                                                rect.max.y + 4.0),
+                            };
+                            let boxr = egui::Rect::from_min_size(c, egui::vec2(w, h));
+                            painter.rect_filled(boxr, 3.0, egui::Color32::WHITE);
+                            painter.rect_stroke(boxr, 3.0, egui::Stroke::new(
+                                0.9, egui::Color32::from_rgb(0x80, 0x80, 0x80)));
+                            painter.text(boxr.center(), egui::Align2::CENTER_CENTER,
+                                         &text, egui::FontId::proportional(9.5),
+                                         egui::Color32::from_rgb(0x33, 0x33, 0x33));
+                        }
+                    }
+                    "icon" => {
+                        let icon = dg.get("icon").and_then(|v| v.as_str())
+                            .unwrap_or("phone");
+                        let glyph = if icon == "mail" { "\u{2709}" } else { "\u{260e}" };
+                        let center = egui::pos2(rect.max.x - 2.0, rect.min.y + 2.0);
+                        painter.circle_filled(center, 10.0,
+                            egui::Color32::from_rgb(0x2E, 0x75, 0xB6));
+                        painter.text(center, egui::Align2::CENTER_CENTER, glyph,
+                                     egui::FontId::proportional(11.0),
+                                     egui::Color32::WHITE);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -2102,6 +2334,457 @@ impl DiagramApp {
         }
     }
 
+    // ------------------------------------------------------------ data linking
+    fn data_sources(&self) -> Vec<DataSource> {
+        self.doc.datasets.get("sources")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default()
+    }
+
+    fn set_data_sources(&mut self, sources: Vec<DataSource>) {
+        let mut root = if self.doc.datasets.is_object() {
+            self.doc.datasets.clone()
+        } else {
+            serde_json::json!({})
+        };
+        root["sources"] = serde_json::to_value(&sources).unwrap_or_default();
+        self.doc.datasets = root;
+    }
+
+    fn active_source(&self) -> Option<DataSource> {
+        let sources = self.data_sources();
+        if let Some(id) = &self.active_source {
+            if let Some(src) = sources.iter().find(|x| &x.id == id) {
+                return Some(src.clone());
+            }
+        }
+        sources.into_iter().next()
+    }
+
+    fn add_data_source(&mut self, path: &std::path::Path, key_idx: usize,
+                       name: String) -> Result<usize, String> {
+        let (headers, rows, _sheet) = read_table(path)?;
+        if key_idx >= headers.len() {
+            return Err("Key column is out of range.".into());
+        }
+        let key = headers[key_idx].clone();
+        let maps: Vec<std::collections::BTreeMap<String, String>> = rows.iter()
+            .map(|r| headers.iter().enumerate()
+                .map(|(i, h)| (h.clone(), r.get(i).cloned().unwrap_or_default()))
+                .collect())
+            .collect();
+        let n = maps.len();
+        let src = DataSource {
+            id: next_id("ds"), name, path: path.to_string_lossy().into_owned(),
+            key, columns: headers, rows: maps,
+        };
+        self.active_source = Some(src.id.clone());
+        let mut sources = self.data_sources();
+        sources.push(src);
+        self.set_data_sources(sources);
+        Ok(n)
+    }
+
+    fn quick_import_data(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Data files", &["xlsx", "xlsm", "ods", "csv", "tsv"])
+            .set_title("Quick Import Data").pick_file() else { return };
+        let name = path.file_stem().map(|x| x.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Data".into());
+        match self.add_data_source(&path, 0, name) {
+            Ok(n) => {
+                let linked = self.link_shapes_to_active(true);
+                self.show_ext_data = true;
+                self.status = format!(
+                    "Imported {n} data row(s); auto-linked {linked} shape(s) by the key column.");
+            }
+            Err(e) => {
+                self.report = vec![format!("Data import failed: {e}")];
+                self.report_open = true;
+            }
+        }
+    }
+
+    fn custom_import_start(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Data files", &["xlsx", "xlsm", "ods", "csv", "tsv"])
+            .set_title("Custom Import Data").pick_file() else { return };
+        match read_table(&path) {
+            Ok((headers, rows, _)) => {
+                let name = path.file_stem()
+                    .map(|x| x.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "Data".into());
+                self.custom_import = Some(CustomImport {
+                    path: path.to_string_lossy().into_owned(),
+                    name, columns: headers, rows, key_idx: 0,
+                });
+            }
+            Err(e) => {
+                self.report = vec![format!("Data import failed: {e}")];
+                self.report_open = true;
+            }
+        }
+    }
+
+    /// Link shapes to rows of the active source by matching shape text
+    /// (or an existing data field) against the key column. With
+    /// `all` = false only the current selection is considered.
+    fn link_shapes_to_active(&mut self, all: bool) -> usize {
+        let Some(src) = self.active_source() else { return 0 };
+        let by_key: std::collections::HashMap<String, usize> = src.rows.iter()
+            .enumerate()
+            .filter_map(|(i, r)| r.get(&src.key).map(|k| (k.trim().to_lowercase(), i)))
+            .collect();
+        let ids: Vec<String> = if all {
+            self.doc.page().shapes.iter().map(|sh| sh.id.clone()).collect()
+        } else {
+            self.selection.clone()
+        };
+        let mut linked = 0;
+        for id in ids {
+            let Some(sh) = self.doc.page_mut().shapes.iter_mut().find(|x| x.id == id)
+                else { continue };
+            let probe = if sh.text.trim().is_empty() {
+                ex_str(sh, "data_key").unwrap_or("").to_string()
+            } else {
+                sh.text.trim().to_string()
+            };
+            if let Some(&ri) = by_key.get(&probe.to_lowercase()) {
+                let row = src.rows[ri].clone();
+                set_ex(sh, "data", serde_json::to_value(&row).unwrap_or_default());
+                set_ex(sh, "data_key",
+                       serde_json::json!(row.get(&src.key).cloned().unwrap_or_default()));
+                set_ex(sh, "data_source", serde_json::json!(src.id));
+                linked += 1;
+            }
+        }
+        linked
+    }
+
+    fn link_data_clicked(&mut self) {
+        if self.data_sources().is_empty() {
+            self.report = vec!["No data source yet — use Quick Import or Custom Import first.".into()];
+            self.report_open = true;
+            return;
+        }
+        let all = self.selection.is_empty();
+        let n = self.link_shapes_to_active(all);
+        self.status = if n > 0 {
+            format!("Linked {n} shape(s) to data rows.")
+        } else {
+            "No shapes matched the key column — shape text must equal a key value.".into()
+        };
+    }
+
+    fn refresh_all_data(&mut self) {
+        let sources = self.data_sources();
+        if sources.is_empty() {
+            self.report = vec!["No data sources to refresh.".into()];
+            self.report_open = true;
+            return;
+        }
+        let mut report: Vec<String> = Vec::new();
+        let mut fresh: Vec<DataSource> = Vec::new();
+        for mut src in sources {
+            if src.path.is_empty() {
+                report.push(format!("{}: no file path stored, skipped.", src.name));
+                fresh.push(src);
+                continue;
+            }
+            match read_table(std::path::Path::new(&src.path)) {
+                Ok((headers, rows, _)) => {
+                    src.columns = headers.clone();
+                    src.rows = rows.iter().map(|r| headers.iter().enumerate()
+                        .map(|(i, h)| (h.clone(), r.get(i).cloned().unwrap_or_default()))
+                        .collect()).collect();
+                    report.push(format!("{}: re-read {} row(s).", src.name, src.rows.len()));
+                }
+                Err(e) => report.push(format!("{}: refresh failed — {e}", src.name)),
+            }
+            fresh.push(src);
+        }
+        self.set_data_sources(fresh);
+        // push refreshed rows into linked shapes
+        let mut updated = 0;
+        let sources = self.data_sources();
+        for page in &mut self.doc.pages {
+            for sh in &mut page.shapes {
+                let (Some(key), Some(sid)) = (
+                    ex_str(sh, "data_key").map(|v| v.to_string()),
+                    ex_str(sh, "data_source").map(|v| v.to_string()),
+                ) else { continue };
+                if let Some(src) = sources.iter().find(|x| x.id == sid) {
+                    if let Some(row) = src.rows.iter()
+                        .find(|r| r.get(&src.key).map(|k| k == &key).unwrap_or(false)) {
+                        set_ex(sh, "data",
+                               serde_json::to_value(row).unwrap_or_default());
+                        updated += 1;
+                    }
+                }
+            }
+        }
+        report.push(format!("Updated data on {updated} linked shape(s)."));
+        self.report = report;
+        self.report_open = true;
+    }
+
+    fn auto_space_selected(&mut self) {
+        let mut ids: Vec<String> = if self.selection.is_empty() {
+            self.doc.page().shapes.iter().map(|sh| sh.id.clone()).collect()
+        } else {
+            self.selection.clone()
+        };
+        if ids.len() < 2 {
+            self.status = "Auto Space needs at least two shapes.".into();
+            return;
+        }
+        let page = self.doc.page_mut();
+        ids.sort_by(|a, b| {
+            let ya = page.shapes.iter().find(|x| &x.id == a).map(|x| x.y).unwrap_or(0.0);
+            let yb = page.shapes.iter().find(|x| &x.id == b).map(|x| x.y).unwrap_or(0.0);
+            ya.partial_cmp(&yb).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let mut floor = f32::MIN;
+        for id in &ids {
+            if let Some(sh) = page.shapes.iter_mut().find(|x| &x.id == id) {
+                if sh.y < floor {
+                    sh.y = floor;
+                }
+                floor = sh.y + sh.height + 24.0;
+            }
+        }
+        self.status = "Auto Space: shapes spread with a 24 pt gap.".into();
+    }
+
+    fn shape_data_map(shape: &Shape) -> std::collections::BTreeMap<String, String> {
+        shape.extras.get("data")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default()
+    }
+
+    fn apply_dg(&mut self, cfg: &DgConfig) {
+        for id in &cfg.shape_ids {
+            if let Some(sh) = self.doc.page_mut().shapes.iter_mut()
+                .find(|x| &x.id == id) {
+                if cfg.kind == "none" {
+                    sh.extras.as_object_mut().map(|o| o.remove("dg"));
+                } else {
+                    set_ex(sh, "dg", serde_json::json!({
+                        "type": cfg.kind, "field": cfg.field, "icon": cfg.icon,
+                    }));
+                }
+            }
+        }
+        self.status = "Data graphic applied.".into();
+    }
+
+    fn insert_legend(&mut self, kind: &str) {
+        let at = self.insert_spot();
+        if kind == "summary" {
+            let sources = self.data_sources();
+            if sources.is_empty() {
+                self.report = vec!["No data sources to summarize — import data first.".into()];
+                self.report_open = true;
+                return;
+            }
+            let mut text = String::from("Data summary\n");
+            for src in &sources {
+                text.push_str(&format!("\n{} — {} rows, key: {}",
+                                       src.name, src.rows.len(), src.key));
+            }
+            let mut sh = Shape::new(next_id("shape"), "text",
+                                    at.x - 130.0, at.y - 60.0, 260.0, 120.0);
+            sh.text = text;
+            sh.fill = "#f2f2f2".into();
+            sh.stroke = "#808080".into();
+            let id = sh.id.clone();
+            self.doc.page_mut().shapes.push(sh);
+            self.selection = vec![id];
+            self.status = "Data summary legend inserted.".into();
+            return;
+        }
+        // color-by legend: categories of the first colorby field in use
+        let mut field: Option<String> = None;
+        let mut cats: Vec<String> = Vec::new();
+        for page in &self.doc.pages {
+            for sh in &page.shapes {
+                if let Some(dg) = sh.extras.get("dg") {
+                    if dg.get("type").and_then(|v| v.as_str()) == Some("colorby") {
+                        let f = dg.get("field").and_then(|v| v.as_str())
+                            .unwrap_or("").to_string();
+                        if field.is_none() { field = Some(f.clone()); }
+                        if field.as_deref() == Some(f.as_str()) {
+                            let val = Self::shape_data_map(sh)
+                                .get(&f).cloned().unwrap_or_default();
+                            if !val.is_empty() && !cats.contains(&val) {
+                                cats.push(val);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let Some(field) = field else {
+            self.report = vec!["No color-by data graphic in this document yet — apply one from the Data tab gallery first.".into()];
+            self.report_open = true;
+            return;
+        };
+        if cats.is_empty() {
+            self.report = vec!["The color-by shapes carry no data values yet.".into()];
+            self.report_open = true;
+            return;
+        }
+        cats.sort();
+        let gid = next_id("legend");
+        let mut made: Vec<String> = Vec::new();
+        let mut title = Shape::new(next_id("shape"), "text",
+                                   at.x - 110.0, at.y - 20.0, 220.0, 24.0);
+        title.text = format!("Legend — {field}");
+        title.fill = "none".into();
+        title.stroke = "none".into();
+        title.group_id = gid.clone();
+        made.push(title.id.clone());
+        self.doc.page_mut().shapes.push(title);
+        for (i, cat) in cats.iter().enumerate() {
+            let y = at.y + 12.0 + i as f32 * 30.0;
+            let mut chip = Shape::new(next_id("shape"), "rect",
+                                      at.x - 110.0, y, 26.0, 20.0);
+            chip.fill = category_color(cat).to_string();
+            chip.stroke = "#666666".into();
+            chip.group_id = gid.clone();
+            made.push(chip.id.clone());
+            self.doc.page_mut().shapes.push(chip);
+            let mut label = Shape::new(next_id("shape"), "text",
+                                       at.x - 76.0, y, 180.0, 20.0);
+            label.text = cat.clone();
+            label.fill = "none".into();
+            label.stroke = "none".into();
+            label.group_id = gid.clone();
+            made.push(label.id.clone());
+            self.doc.page_mut().shapes.push(label);
+        }
+        self.selection = made;
+        self.status = "Legend inserted.".into();
+    }
+
+    fn dg_fields_available(&self, ids: &[String]) -> Vec<String> {
+        let mut fields: Vec<String> = Vec::new();
+        for page in &self.doc.pages {
+            for sh in &page.shapes {
+                if ids.contains(&sh.id) {
+                    for k in Self::shape_data_map(sh).keys() {
+                        if !fields.contains(k) { fields.push(k.clone()); }
+                    }
+                }
+            }
+        }
+        if fields.is_empty() {
+            if let Some(src) = self.active_source() {
+                fields = src.columns.clone();
+            }
+        }
+        fields
+    }
+
+    fn dg_gallery_clicked(&mut self, kind: &str) {
+        if self.selection.is_empty() {
+            self.status = "Select shape(s) first, then pick a data graphic.".into();
+            return;
+        }
+        if kind == "none" {
+            let cfg = DgConfig { shape_ids: self.selection.clone(),
+                                 kind: "none".into(), field: String::new(),
+                                 icon: String::new() };
+            self.apply_dg(&cfg);
+            return;
+        }
+        if kind == "phone" || kind == "mail" {
+            let fields = self.dg_fields_available(&self.selection.clone());
+            let cfg = DgConfig {
+                shape_ids: self.selection.clone(), kind: "icon".into(),
+                field: fields.into_iter().next().unwrap_or_default(),
+                icon: kind.into(),
+            };
+            self.apply_dg(&cfg);
+            return;
+        }
+        let fields = self.dg_fields_available(&self.selection.clone());
+        self.dg_config = Some(DgConfig {
+            shape_ids: self.selection.clone(), kind: kind.into(),
+            field: fields.into_iter().next().unwrap_or_default(),
+            icon: String::new(),
+        });
+    }
+
+    fn dg_configure_clicked(&mut self) {
+        if self.selection.is_empty() {
+            self.status = "Select a shape to configure its data graphic.".into();
+            return;
+        }
+        let mut cfg = DgConfig { shape_ids: self.selection.clone(),
+                                 kind: "callout".into(), field: String::new(),
+                                 icon: String::new() };
+        if let Some(sh) = self.doc.page().shapes.iter()
+            .find(|x| self.selection.contains(&x.id)) {
+            if let Some(dg) = sh.extras.get("dg") {
+                cfg.kind = dg.get("type").and_then(|v| v.as_str())
+                    .unwrap_or("callout").to_string();
+                cfg.field = dg.get("field").and_then(|v| v.as_str())
+                    .unwrap_or("").to_string();
+                cfg.icon = dg.get("icon").and_then(|v| v.as_str())
+                    .unwrap_or("").to_string();
+            }
+        }
+        if cfg.field.is_empty() {
+            let fields = self.dg_fields_available(&self.selection.clone());
+            cfg.field = fields.into_iter().next().unwrap_or_default();
+        }
+        self.dg_config = Some(cfg);
+    }
+
+    fn dg_apply_all(&mut self, kind: &str) {
+        let Some(src) = self.active_source() else {
+            self.report = vec!["No data source yet — import data first.".into()];
+            self.report_open = true;
+            return;
+        };
+        let field = if kind == "databar" {
+            // first numeric column of the source
+            let mut found = src.key.clone();
+            for col in &src.columns {
+                if src.rows.iter().filter_map(|r| r.get(col))
+                    .filter(|v| !v.is_empty())
+                    .all(|v| v.parse::<f64>().is_ok())
+                    && src.rows.iter().any(|r| r.get(col).map(|v| !v.is_empty()).unwrap_or(false)) {
+                    found = col.clone();
+                    break;
+                }
+            }
+            found
+        } else {
+            src.key.clone()
+        };
+        let ids: Vec<String> = self.doc.page().shapes.iter()
+            .filter(|sh| sh.extras.get("data").is_some())
+            .map(|sh| sh.id.clone()).collect();
+        if ids.is_empty() {
+            self.status = "No linked shapes on this page yet — use Link Data first.".into();
+            return;
+        }
+        let cfg = DgConfig { shape_ids: ids, kind: kind.into(), field,
+                             icon: String::new() };
+        self.apply_dg(&cfg);
+    }
+
+    fn dg_remove_all(&mut self) {
+        for page in &mut self.doc.pages {
+            for sh in &mut page.shapes {
+                sh.extras.as_object_mut().map(|o| o.remove("dg"));
+            }
+        }
+        self.status = "All data graphics removed.".into();
+    }
+
     // ------------------------------------------------------------ dialogs
     fn poll_ai(&mut self) {
         if let Some(rx) = &self.ai_rx {
@@ -2126,6 +2809,240 @@ impl DiagramApp {
                         self.report_open = true;
                     }
                 }
+            }
+        }
+    }
+
+    fn data_windows(&mut self, ctx: &egui::Context) {
+        // ---------- Custom Import ----------
+        if let Some(mut ci) = self.custom_import.take() {
+            let mut open = true;
+            let mut done = false;
+            let mut cancel = false;
+            egui::Window::new("Custom Import").open(&mut open)
+                .resizable(true).default_size([430.0, 300.0]).show(ctx, |ui| {
+                ui.label(format!("File: {}", ci.path));
+                ui.label(format!("{} column(s), {} row(s). First row is the header.",
+                                 ci.columns.len(), ci.rows.len()));
+                ui.horizontal(|ui| {
+                    ui.label("Source name:");
+                    ui.text_edit_singleline(&mut ci.name);
+                });
+                ui.label("Key column (shapes link by matching this value):");
+                for (i, col) in ci.columns.iter().enumerate() {
+                    if ui.selectable_label(ci.key_idx == i, col).clicked() {
+                        ci.key_idx = i;
+                    }
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Import").clicked() { done = true; }
+                    if ui.button("Cancel").clicked() { cancel = true; }
+                });
+            });
+            if done {
+                let path = std::path::PathBuf::from(&ci.path);
+                match self.add_data_source(&path, ci.key_idx, ci.name.clone()) {
+                    Ok(n) => {
+                        let linked = self.link_shapes_to_active(true);
+                        self.show_ext_data = true;
+                        self.status = format!(
+                            "Imported {n} data row(s); auto-linked {linked} shape(s).");
+                    }
+                    Err(e) => {
+                        self.report = vec![format!("Data import failed: {e}")];
+                        self.report_open = true;
+                    }
+                }
+            } else if !cancel && open {
+                self.custom_import = Some(ci);
+            }
+        }
+        // ---------- Data Graphics Configure ----------
+        if let Some(mut cfg) = self.dg_config.take() {
+            let mut open = true;
+            let mut apply = false;
+            let mut cancel = false;
+            let fields = self.dg_fields_available(&cfg.shape_ids.clone());
+            egui::Window::new("Configure Data Graphic").open(&mut open)
+                .resizable(true).default_size([380.0, 300.0]).show(ctx, |ui| {
+                ui.label(format!("Graphic: {}", cfg.kind));
+                ui.label(format!("Applies to {} shape(s).", cfg.shape_ids.len()));
+                ui.separator();
+                ui.label("Data field:");
+                if fields.is_empty() {
+                    ui.label("No data fields — link the shapes to data first.");
+                }
+                for f in &fields {
+                    if ui.selectable_label(cfg.field == *f, f).clicked() {
+                        cfg.field = f.clone();
+                    }
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Apply").clicked() { apply = true; }
+                    if ui.button("Cancel").clicked() { cancel = true; }
+                });
+            });
+            if apply {
+                self.apply_dg(&cfg);
+            } else if !cancel && open {
+                self.dg_config = Some(cfg);
+            }
+        }
+        // ---------- Shape Data ----------
+        if self.show_shape_data {
+            let mut open = true;
+            egui::Window::new("Shape Data").open(&mut open)
+                .resizable(true).default_size([380.0, 340.0]).show(ctx, |ui| {
+                let Some(id) = self.selection.first().cloned() else {
+                    ui.label("Select a shape to see and edit its data.");
+                    return;
+                };
+                let Some(shape) = self.doc.page().shapes.iter()
+                    .find(|x| x.id == id).cloned() else {
+                    ui.label("Select a shape to see and edit its data.");
+                    return;
+                };
+                ui.label(egui::RichText::new(
+                    if shape.text.is_empty() { "(no text)".into() } else { shape.text.clone() })
+                    .strong());
+                if let Some(key) = ex_str(&shape, "data_key").map(|v| v.to_string()) {
+                    ui.label(format!("Linked key: {key}"));
+                    if ui.button("Unlink").clicked() {
+                        if let Some(sh) = self.doc.page_mut().shapes.iter_mut()
+                            .find(|x| x.id == id) {
+                            if let Some(o) = sh.extras.as_object_mut() {
+                                o.remove("data_key");
+                                o.remove("data_source");
+                            }
+                        }
+                    }
+                }
+                ui.separator();
+                let mut data = Self::shape_data_map(&shape);
+                let mut changed = false;
+                let mut remove_key: Option<String> = None;
+                egui::Grid::new("shape-data-grid").striped(true).show(ui, |ui| {
+                    for (k, v) in data.iter_mut() {
+                        ui.label(k);
+                        if ui.text_edit_singleline(v).changed() { changed = true; }
+                        if ui.button("\u{2715}").clicked() {
+                            remove_key = Some(k.clone());
+                        }
+                        ui.end_row();
+                    }
+                });
+                if let Some(k) = remove_key {
+                    data.remove(&k);
+                    changed = true;
+                }
+                if changed {
+                    if let Some(sh) = self.doc.page_mut().shapes.iter_mut()
+                        .find(|x| x.id == id) {
+                        set_ex(sh, "data",
+                               serde_json::to_value(&data).unwrap_or_default());
+                    }
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.text_edit_singleline(&mut self.sd_new_key);
+                    ui.text_edit_singleline(&mut self.sd_new_val);
+                    if ui.button("Add field").clicked()
+                        && !self.sd_new_key.trim().is_empty() {
+                        let mut data = Self::shape_data_map(&shape);
+                        data.insert(self.sd_new_key.trim().to_string(),
+                                    self.sd_new_val.clone());
+                        if let Some(sh) = self.doc.page_mut().shapes.iter_mut()
+                            .find(|x| x.id == id) {
+                            set_ex(sh, "data",
+                                   serde_json::to_value(&data).unwrap_or_default());
+                        }
+                        self.sd_new_key.clear();
+                        self.sd_new_val.clear();
+                    }
+                });
+            });
+            self.show_shape_data = open;
+        }
+        // ---------- External Data ----------
+        if self.show_ext_data {
+            let mut open = true;
+            let mut new_active: Option<String> = None;
+            let mut delete_src: Option<String> = None;
+            let mut link_row: Option<std::collections::BTreeMap<String, String>> = None;
+            egui::Window::new("External Data").open(&mut open)
+                .resizable(true).default_size([560.0, 380.0]).show(ctx, |ui| {
+                let sources = self.data_sources();
+                if sources.is_empty() {
+                    ui.label("No data sources — use Quick Import or Custom Import on the Data tab.");
+                    return;
+                }
+                for src in &sources {
+                    let is_active = self.active_source().map(|a| a.id == src.id)
+                        .unwrap_or(false);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(&src.name).strong());
+                        ui.label(format!("{} rows · key: {}", src.rows.len(), src.key));
+                        if !is_active && ui.button("Make active").clicked() {
+                            new_active = Some(src.id.clone());
+                        }
+                        if ui.button("Remove").clicked() {
+                            delete_src = Some(src.id.clone());
+                        }
+                    });
+                    egui::ScrollArea::vertical().id_salt(&src.id)
+                        .max_height(150.0).show(ui, |ui| {
+                        egui::Grid::new(format!("ext-{}", src.id)).striped(true)
+                            .show(ui, |ui| {
+                            for c in &src.columns {
+                                ui.label(egui::RichText::new(c).strong());
+                            }
+                            ui.label("");
+                            ui.end_row();
+                            for row in src.rows.iter().take(100) {
+                                for c in &src.columns {
+                                    ui.label(row.get(c).cloned().unwrap_or_default());
+                                }
+                                if ui.button("Link \u{2192} selection").clicked() {
+                                    link_row = Some(row.clone());
+                                }
+                                ui.end_row();
+                            }
+                        });
+                    });
+                    ui.separator();
+                }
+            });
+            self.show_ext_data = open;
+            if let Some(id) = new_active {
+                self.active_source = Some(id);
+            }
+            if let Some(id) = delete_src {
+                let mut sources = self.data_sources();
+                sources.retain(|x| x.id != id);
+                self.set_data_sources(sources);
+                if self.active_source.as_deref() == Some(id.as_str()) {
+                    self.active_source = None;
+                }
+            }
+            if let Some(row) = link_row {
+                let src = self.active_source();
+                let mut n = 0;
+                for id in self.selection.clone() {
+                    if let Some(sh) = self.doc.page_mut().shapes.iter_mut()
+                        .find(|x| x.id == id) {
+                        set_ex(sh, "data",
+                               serde_json::to_value(&row).unwrap_or_default());
+                        if let Some(src) = &src {
+                            set_ex(sh, "data_key", serde_json::json!(
+                                row.get(&src.key).cloned().unwrap_or_default()));
+                            set_ex(sh, "data_source", serde_json::json!(src.id));
+                        }
+                        n += 1;
+                    }
+                }
+                self.status = format!("Linked {n} shape(s) to the chosen row.");
             }
         }
     }
@@ -2170,6 +3087,7 @@ impl DiagramApp {
             self.ai_open = open;
         }
         self.chart_editor_window(ctx);
+        self.data_windows(ctx);
         if self.icons_open {
             let mut open = self.icons_open;
             let mut picked: Option<Master> = None;
@@ -2861,6 +3779,17 @@ pub const THEMES: &[ThemeDef] = &[
                accents: ["#6c8ebf", "#a9c4e4", "#8eaadb", "#2e75b6"] },
 ];
 
+// ------------------------------------------------------------ data linking (Data tab)
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct DataSource {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub key: String,
+    pub columns: Vec<String>,
+    pub rows: Vec<std::collections::BTreeMap<String, String>>,
+}
+
 fn theme_tile(ui: &mut egui::Ui, t: &ThemeDef, selected: bool) -> bool {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(84.0, 50.0),
                                               egui::Sense::click());
@@ -2911,6 +3840,72 @@ fn variant_tile(ui: &mut egui::Ui, t: &ThemeDef, variant: usize,
             egui::pos2(rect.min.x + 8.0 + k as f32 * 12.0, rect.max.y - 14.0),
             egui::vec2(10.0, 8.0));
         painter.rect_filled(cell, 1.0, acc[k]);
+    }
+    resp.clicked()
+}
+
+pub fn category_color(cat: &str) -> &'static str {
+    const CATS: &[&str] = &["#2e75b6", "#70ad47", "#ffc000", "#ed7d31",
+                            "#7030a0", "#c00000", "#00838f", "#8d6e63"];
+    let mut h: u32 = 0;
+    for b in cat.bytes() {
+        h = h.wrapping_mul(31).wrapping_add(b as u32);
+    }
+    CATS[(h as usize) % CATS.len()]
+}
+
+fn dg_tile(ui: &mut egui::Ui, kind: &str) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(58.0, 40.0),
+                                              egui::Sense::click());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 3.0, egui::Color32::from_rgb(0xF7, 0xF7, 0xF7));
+    painter.rect_stroke(rect, 3.0,
+        egui::Stroke::new(0.8, egui::Color32::from_rgb(0xB0, 0xB0, 0xB0)));
+    let inner = rect.shrink(7.0);
+    let blue = egui::Color32::from_rgb(0x2E, 0x75, 0xB6);
+    let gray = egui::Color32::from_rgb(0x59, 0x59, 0x59);
+    match kind {
+        "databar" => {
+            for i in 0..3 {
+                let w = inner.width() * (0.4 + 0.25 * i as f32);
+                let r = egui::Rect::from_min_size(
+                    egui::pos2(inner.min.x, inner.min.y + 2.0 + i as f32 * 9.0),
+                    egui::vec2(w, 5.0));
+                painter.rect_filled(r, 1.0, blue);
+            }
+        }
+        "callout" => {
+            painter.rect_stroke(inner, 2.0, egui::Stroke::new(1.0, gray));
+            for i in 0..2 {
+                let y = inner.min.y + 6.0 + i as f32 * 8.0;
+                painter.line_segment(
+                    [egui::pos2(inner.min.x + 4.0, y),
+                     egui::pos2(inner.max.x - 4.0, y)],
+                    egui::Stroke::new(1.6, gray));
+            }
+        }
+        "colorby" => {
+            let cols = ["#2e75b6", "#70ad47", "#ffc000", "#ed7d31"];
+            for i in 0..4 {
+                let r = egui::Rect::from_min_size(
+                    egui::pos2(inner.min.x + (i % 2) as f32 * 14.0,
+                               inner.min.y + (i / 2) as f32 * 13.0),
+                    egui::vec2(12.0, 11.0));
+                painter.rect_filled(r, 1.0, color(cols[i]));
+            }
+        }
+        "phone" => {
+            painter.text(rect.center(), egui::Align2::CENTER_CENTER, "\u{260e}",
+                         egui::FontId::proportional(20.0), blue);
+        }
+        "mail" => {
+            painter.rect_stroke(inner, 1.0, egui::Stroke::new(1.4, blue));
+            painter.line_segment([inner.min, egui::pos2(inner.center().x, inner.center().y)],
+                                 egui::Stroke::new(1.2, blue));
+            painter.line_segment([egui::pos2(inner.center().x, inner.center().y), inner.max],
+                                 egui::Stroke::new(1.2, blue));
+        }
+        _ => {}
     }
     resp.clicked()
 }
@@ -4294,6 +5289,65 @@ mod insert_tests {
     }
 
     #[test]
+    fn data_read_table_csv() {
+        let path = std::env::temp_dir().join("vmap-test-table.csv");
+        std::fs::write(&path, "Name,Status,Load\nPump A,OK,40\nPump B,Fault,85\n").unwrap();
+        let (headers, rows, _) = read_table(&path).unwrap();
+        assert_eq!(headers, vec!["Name", "Status", "Load"]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1][1], "Fault");
+        assert_eq!(rows[0][2], "40");
+    }
+
+    #[test]
+    fn data_link_graphics_and_legend() {
+        let mut app = DiagramApp::new();
+        let a = t_shape(&mut app, "rect", 50.0, 50.0);
+        let b = t_shape(&mut app, "rect", 300.0, 50.0);
+        app.doc.page_mut().shapes.iter_mut().find(|x| x.id == a).unwrap().text = "Pump A".into();
+        app.doc.page_mut().shapes.iter_mut().find(|x| x.id == b).unwrap().text = "Pump B".into();
+        let src = DataSource {
+            id: "ds1".into(), name: "pumps".into(), path: String::new(),
+            key: "Name".into(),
+            columns: vec!["Name".into(), "Status".into(), "Load".into()],
+            rows: vec![
+                [("Name".into(), "Pump A".into()), ("Status".into(), "OK".into()),
+                 ("Load".into(), "40".into())].into_iter().collect(),
+                [("Name".into(), "Pump B".into()), ("Status".into(), "Fault".into()),
+                 ("Load".into(), "85".into())].into_iter().collect(),
+            ],
+        };
+        app.set_data_sources(vec![src]);
+        app.active_source = Some("ds1".into());
+        let linked = app.link_shapes_to_active(true);
+        assert_eq!(linked, 2);
+        let sa = app.doc.page().shape(&a).unwrap().clone();
+        assert_eq!(DiagramApp::shape_data_map(&sa).get("Status").map(|v| v.as_str()),
+                   Some("OK"));
+        assert_eq!(ex_str(&sa, "data_key"), Some("Pump A"));
+        // data graphics: color-by Status + legend
+        let cfg = DgConfig { shape_ids: vec![a.clone(), b.clone()],
+                             kind: "colorby".into(), field: "Status".into(),
+                             icon: String::new() };
+        app.apply_dg(&cfg);
+        assert_ne!(category_color("OK"), category_color("Fault"));
+        let before = app.doc.page().shapes.len();
+        app.insert_legend("colorby");
+        // title + 2 chips + 2 labels
+        assert_eq!(app.doc.page().shapes.len(), before + 5);
+        // databar field choice picks the numeric column
+        app.dg_apply_all("databar");
+        let sa = app.doc.page().shape(&a).unwrap();
+        let dg = sa.extras.get("dg").unwrap();
+        assert_eq!(dg.get("type").and_then(|v| v.as_str()), Some("databar"));
+        assert_eq!(dg.get("field").and_then(|v| v.as_str()), Some("Load"));
+        // datasets survive a document JSON round-trip
+        let json = serde_json::to_string(&app.doc).unwrap();
+        let back: DiagramDocument = serde_json::from_str(&json).unwrap();
+        assert!(back.datasets.get("sources").is_some());
+    }
+
+    #[test]
     fn design_page_fields_roundtrip() {
         let mut app = DiagramApp::new();
         app.doc.page_mut().bg = "#eaf1fa".into();
@@ -4615,6 +5669,58 @@ macro_rules! first_sheet_cells {
             .map(|row| row.iter().map(cellval_of).collect()).collect();
         (cells, name)
     }};
+}
+
+fn cellval_string(v: &CellVal) -> String {
+    match v {
+        CellVal::Text(t) => t.clone(),
+        CellVal::Num(n) => {
+            if n.fract() == 0.0 && n.abs() < 1e15 {
+                format!("{}", *n as i64)
+            } else {
+                format!("{n}")
+            }
+        }
+        CellVal::Empty => String::new(),
+    }
+}
+
+/// Read a raw table (headers + string rows) from .xlsx/.xlsm/.ods/.csv/.tsv.
+pub fn read_table(path: &std::path::Path)
+        -> Result<(Vec<String>, Vec<Vec<String>>, String), String> {
+    use calamine::Reader as _;
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let (cells, sheet): (Vec<Vec<CellVal>>, String) = if ext == "csv" || ext == "tsv" {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("Cannot read file: {e}"))?;
+        let sep = if ext == "tsv" { '\t' }
+            else if text.lines().next()
+                .map(|l| l.matches(';').count() > l.matches(',').count())
+                .unwrap_or(false) { ';' } else { ',' };
+        (parse_csv(&text, sep), "CSV".into())
+    } else if ext == "ods" {
+        let mut wb: calamine::Ods<_> = calamine::open_workbook(path)
+            .map_err(|e: calamine::OdsError| e.to_string())?;
+        first_sheet_cells!(wb)
+    } else if ext == "xlsx" || ext == "xlsm" {
+        let mut wb: calamine::Xlsx<_> = calamine::open_workbook(path)
+            .map_err(|e: calamine::XlsxError| e.to_string())?;
+        first_sheet_cells!(wb)
+    } else {
+        return Err(format!("Unsupported data file: .{ext} (use .xlsx, .ods or .csv)"));
+    };
+    let mut iter = cells.into_iter();
+    let headers: Vec<String> = iter.next().unwrap_or_default().iter()
+        .map(cellval_string).collect();
+    if headers.is_empty() || headers.iter().all(|h| h.is_empty()) {
+        return Err("The file has no header row.".into());
+    }
+    let rows: Vec<Vec<String>> = iter
+        .filter(|r| r.iter().any(|c| !cellval_string(c).is_empty()))
+        .map(|r| r.iter().map(cellval_string).collect())
+        .collect();
+    Ok((headers, rows, sheet))
 }
 
 /// Read chart data from a spreadsheet file: .xlsx/.xlsm (Excel),

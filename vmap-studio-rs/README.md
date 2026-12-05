@@ -105,6 +105,16 @@ the second mode (top-left switch).
   rendered on canvas and in SVG export), and Layout: Re-Layout Page
   (hierarchical top-down or left-right, circular, grid) and a
   page-wide Connectors style switch.
+- **Data tab** — data linking like Visio: Quick Import and Custom
+  Import bring a spreadsheet (Excel/ODS/CSV) in as a data source stored
+  in the document; shapes link to rows by a key column and carry the row
+  as shape data (Shape Data window edits it; External Data window lists
+  sources and rows and links rows to the selection). Refresh All re-reads
+  the files and updates linked shapes. The Data Graphics gallery adds
+  data bars, callouts (Position menu), color-by-category overlays and
+  phone/mail icons; Insert Legend builds a color-by legend or a data
+  summary; Link Data and the Advanced Data Graphics menu work on all
+  linked shapes at once.
 - **Mind maps** — topic tree with balanced layout, inline editing,
   Tab/Enter/Del shortcuts, drag to offset topics, JSON save/load.
 
