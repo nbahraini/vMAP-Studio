@@ -98,6 +98,13 @@ the second mode (top-left switch).
   ink shapes in the document (they move, save and export to SVG as
   paths), and **Ink to Text** converts selected handwriting to a text
   box using Gemini vision (uses the same API key as AI Diagram).
+- **Design tab** — Page Setup (Orientation, Size, Auto Size), a
+  six-theme gallery with four variants per theme (themes recolor the
+  document by theme slots and set the page background), Backgrounds,
+  Borders & Titles (single/double page borders and a title block,
+  rendered on canvas and in SVG export), and Layout: Re-Layout Page
+  (hierarchical top-down or left-right, circular, grid) and a
+  page-wide Connectors style switch.
 - **Mind maps** — topic tree with balanced layout, inline editing,
   Tab/Enter/Del shortcuts, drag to offset topics, JSON save/load.
 

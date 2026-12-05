@@ -159,10 +159,17 @@ pub struct Page {
     pub connectors: Vec<Connector>,
     #[serde(default)]
     pub layers: Vec<Layer>,
+    #[serde(default = "d_bg")]
+    pub bg: String,
+    #[serde(default)]
+    pub border: u8,
+    #[serde(default)]
+    pub title_block: u8,
 }
 
 fn d_pw() -> f32 { 1122.0 }
 fn d_ph() -> f32 { 794.0 }
+fn d_bg() -> String { "#ffffff".to_string() }
 
 impl Page {
     pub fn new(name: &str) -> Self {
@@ -170,6 +177,7 @@ impl Page {
             name: name.into(), width: d_pw(), height: d_ph(),
             shapes: Vec::new(), connectors: Vec::new(),
             layers: vec![Layer { name: "Layer 1".into(), visible: true, locked: false }],
+            bg: d_bg(), border: 0, title_block: 0,
         }
     }
     pub fn shape(&self, id: &str) -> Option<&Shape> {

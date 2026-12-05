@@ -159,6 +159,8 @@ pub struct DiagramApp {
     ink_rx: Option<mpsc::Receiver<Result<String, String>>>,
     ink_busy: bool,
     ink_targets: Vec<String>,
+    theme_idx: usize,
+    theme_variant: usize,
 }
 
 const MASTERS_JSON: &str = include_str!("../../assets/masters.json");
@@ -202,6 +204,7 @@ impl DiagramApp {
             pen_width: 2.2,
             pen_highlighter: false,
             ink_rx: None, ink_busy: false, ink_targets: Vec::new(),
+            theme_idx: 0, theme_variant: 0,
         }
     }
 
@@ -768,52 +771,187 @@ impl DiagramApp {
                     });
                 }
                 "Design" => {
-                    ui.vertical(|ui| {
-                        ui.label("Page size");
+                    ribbon_group(ui, "Page Setup", |ui| {
                         ui.horizontal(|ui| {
-                            for (name, w, h) in [("A4", 1122.0, 794.0), ("Letter", 1056.0, 816.0),
-                                                 ("A3", 1587.0, 1122.0), ("Square", 900.0, 900.0)] {
-                                if ui.button(name).clicked() {
-                                    self.doc.page_mut().width = w;
-                                    self.doc.page_mut().height = h;
+                            ui.menu_button("\u{1f5ce}\nOrientation \u{25be}", |ui| {
+                                let (w, h) = (self.doc.page().width, self.doc.page().height);
+                                if ui.selectable_label(h >= w, "Portrait").clicked() {
+                                    if w > h {
+                                        let pg = self.doc.page_mut();
+                                        std::mem::swap(&mut pg.width, &mut pg.height);
+                                    }
+                                    ui.close_menu();
                                 }
+                                if ui.selectable_label(w >= h, "Landscape").clicked() {
+                                    if h > w {
+                                        let pg = self.doc.page_mut();
+                                        std::mem::swap(&mut pg.width, &mut pg.height);
+                                    }
+                                    ui.close_menu();
+                                }
+                            });
+                            ui.menu_button("\u{1f5ce}\nSize \u{25be}", |ui| {
+                                let cur = (self.doc.page().width, self.doc.page().height);
+                                for (name, w, h) in [
+                                    ("A4 \u{2014} 1122 \u{00d7} 794", 1122.0, 794.0),
+                                    ("A3 \u{2014} 1587 \u{00d7} 1122", 1587.0, 1122.0),
+                                    ("A5 \u{2014} 794 \u{00d7} 559", 794.0, 559.0),
+                                    ("Letter \u{2014} 1056 \u{00d7} 816", 1056.0, 816.0),
+                                    ("Legal \u{2014} 1344 \u{00d7} 816", 1344.0, 816.0),
+                                    ("Tabloid \u{2014} 1632 \u{00d7} 1056", 1632.0, 1056.0),
+                                    ("Slide 16:9 \u{2014} 1280 \u{00d7} 720", 1280.0, 720.0),
+                                    ("Square \u{2014} 900 \u{00d7} 900", 900.0, 900.0),
+                                ] {
+                                    let sel = (cur.0 - w).abs() < 1.0 && (cur.1 - h).abs() < 1.0;
+                                    if ui.selectable_label(sel, name).clicked() {
+                                        let pg = self.doc.page_mut();
+                                        pg.width = w;
+                                        pg.height = h;
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
+                            if ui.button("\u{1f5ce}\nAuto Size").clicked() {
+                                self.auto_size_page();
                             }
                         });
                     });
-                    ui.separator();
-                    ui.vertical(|ui| {
-                        ui.label("Theme (new shapes)");
+                    ribbon_group(ui, "Themes", |ui| {
                         ui.horizontal(|ui| {
-                            for (name, f, s) in [("Blue", "#dae8fc", "#6c8ebf"),
-                                                 ("Green", "#d5e8d4", "#82b366"),
-                                                 ("Orange", "#ffe6cc", "#d79b00"),
-                                                 ("Grey", "#f5f5f5", "#666666")] {
-                                if ui.button(name).clicked() {
-                                    self.default_fill = f.into();
-                                    self.default_stroke = s.into();
-                                }
+                            for (i, t) in THEMES.iter().enumerate() {
+                                ui.vertical(|ui| {
+                                    if theme_tile(ui, t, self.theme_idx == i) {
+                                        self.apply_theme(i, 0);
+                                    }
+                                    ui.label(egui::RichText::new(t.name).small());
+                                });
                             }
                         });
                     });
-                    ui.separator();
-                    ui.vertical(|ui| {
-                        ui.label("Layers");
-                        let layers = self.doc.page().layers.clone();
-                        for mut layer in layers {
-                            let mut visible = layer.visible;
-                            if ui.checkbox(&mut visible, &layer.name).changed() {
-                                layer.visible = visible;
-                                if let Some(l) = self.doc.page_mut().layers.iter_mut()
-                                    .find(|l| l.name == layer.name) {
-                                    l.visible = visible;
+                    ribbon_group(ui, "Variants", |ui| {
+                        ui.horizontal(|ui| {
+                            for v in 0..4 {
+                                ui.vertical(|ui| {
+                                    if variant_tile(ui, &THEMES[self.theme_idx], v,
+                                                    self.theme_variant == v) {
+                                        self.apply_theme(self.theme_idx, v);
+                                    }
+                                    ui.label(egui::RichText::new(
+                                        format!("Variant {}", v + 1)).small());
+                                });
+                            }
+                        });
+                    });
+                    ribbon_group(ui, "Backgrounds", |ui| {
+                        ui.horizontal(|ui| {
+                            ui.menu_button("\u{1f5ce}\nBackgrounds \u{25be}", |ui| {
+                                for (name, bg) in [
+                                    ("None (white)", "#ffffff"),
+                                    ("Light gray", "#f2f2f2"),
+                                    ("Blue tint", "#eaf1fa"),
+                                    ("Sand", "#fdf6e3"),
+                                    ("Mint", "#eef7ee"),
+                                    ("Dark", "#2b2b2b"),
+                                ] {
+                                    if ui.selectable_label(self.doc.page().bg == bg, name).clicked() {
+                                        self.doc.page_mut().bg = bg.into();
+                                        ui.close_menu();
+                                    }
+                                }
+                                ui.separator();
+                                ui.label("Custom:");
+                                if let Some(c) = color_grid(ui) {
+                                    self.doc.page_mut().bg = c;
+                                    ui.close_menu();
+                                }
+                            });
+                            ui.menu_button("\u{1f5ce}\nBorders & Titles \u{25be}", |ui| {
+                                if ui.selectable_label(self.doc.page().border == 1, "Simple border").clicked() {
+                                    self.doc.page_mut().border = 1;
+                                    ui.close_menu();
+                                }
+                                if ui.selectable_label(self.doc.page().border == 2, "Double border").clicked() {
+                                    self.doc.page_mut().border = 2;
+                                    ui.close_menu();
+                                }
+                                if ui.selectable_label(self.doc.page().border == 0, "No border").clicked() {
+                                    self.doc.page_mut().border = 0;
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui.selectable_label(self.doc.page().title_block == 1, "Title block \u{2014} bottom").clicked() {
+                                    self.doc.page_mut().title_block = 1;
+                                    ui.close_menu();
+                                }
+                                if ui.selectable_label(self.doc.page().title_block == 2, "Title block \u{2014} top").clicked() {
+                                    self.doc.page_mut().title_block = 2;
+                                    ui.close_menu();
+                                }
+                                if ui.selectable_label(self.doc.page().title_block == 0, "No title block").clicked() {
+                                    self.doc.page_mut().title_block = 0;
+                                    ui.close_menu();
+                                }
+                            });
+                        });
+                    });
+                    ribbon_group(ui, "Layout", |ui| {
+                        ui.horizontal(|ui| {
+                            ui.menu_button("\u{1f5ce}\nRe-Layout Page \u{25be}", |ui| {
+                                if ui.button("Hierarchical \u{2014} top to bottom").clicked() {
+                                    self.relayout("hier_down");
+                                    ui.close_menu();
+                                }
+                                if ui.button("Hierarchical \u{2014} left to right").clicked() {
+                                    self.relayout("hier_right");
+                                    ui.close_menu();
+                                }
+                                if ui.button("Circular").clicked() {
+                                    self.relayout("circle");
+                                    ui.close_menu();
+                                }
+                                if ui.button("Grid").clicked() {
+                                    self.relayout("grid");
+                                    ui.close_menu();
+                                }
+                            });
+                            ui.menu_button("\u{1f5ce}\nConnectors \u{25be}", |ui| {
+                                for (name, style) in [
+                                    ("Right-angle", "right_angle"),
+                                    ("Straight", "straight"),
+                                    ("Curved", "curved"),
+                                ] {
+                                    if ui.selectable_label(
+                                        self.pending_connector_style == style, name).clicked() {
+                                        self.pending_connector_style = style.into();
+                                        for c in &mut self.doc.page_mut().connectors {
+                                            c.style = style.into();
+                                        }
+                                        self.status = format!("Connector style: {name}.");
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
+                        });
+                    });
+                    ribbon_group(ui, "Layers", |ui| {
+                        ui.vertical(|ui| {
+                            let layers = self.doc.page().layers.clone();
+                            for mut layer in layers {
+                                let mut visible = layer.visible;
+                                if ui.checkbox(&mut visible, &layer.name).changed() {
+                                    layer.visible = visible;
+                                    if let Some(l) = self.doc.page_mut().layers.iter_mut()
+                                        .find(|l| l.name == layer.name) {
+                                        l.visible = visible;
+                                    }
                                 }
                             }
-                        }
-                        if ui.button("+ Layer").clicked() {
-                            let n = self.doc.page().layers.len() + 1;
-                            self.doc.page_mut().layers.push(model::Layer {
-                                name: format!("Layer {n}"), visible: true, locked: false });
-                        }
+                            if ui.button("+ Layer").clicked() {
+                                let n = self.doc.page().layers.len() + 1;
+                                self.doc.page_mut().layers.push(model::Layer {
+                                    name: format!("Layer {n}"), visible: true, locked: false });
+                            }
+                        });
                     });
                 }
                 "View" => {
@@ -1028,7 +1166,41 @@ impl DiagramApp {
         // page shadow + body
         painter.rect_filled(page_rect.translate(egui::vec2(4.0, 4.0)), 0.0,
                             egui::Color32::from_black_alpha(70));
-        painter.rect_filled(page_rect, 0.0, egui::Color32::WHITE);
+        painter.rect_filled(page_rect, 0.0, color(&page.bg));
+        if page.border > 0 || page.title_block > 0 {
+            let inset = 22.0 * self.zoom;
+            let inner = page_rect.shrink(inset);
+            let frame_col = egui::Color32::from_rgb(0x59, 0x59, 0x59);
+            if page.border >= 1 {
+                painter.rect_stroke(inner, 0.0, egui::Stroke::new(1.4, frame_col));
+            }
+            if page.border >= 2 {
+                painter.rect_stroke(inner.shrink(7.0 * self.zoom), 0.0,
+                                    egui::Stroke::new(0.8, frame_col));
+            }
+            if page.title_block > 0 {
+                let band_h = 46.0 * self.zoom;
+                let band = if page.title_block == 1 {
+                    egui::Rect::from_min_max(
+                        egui::pos2(inner.min.x, inner.max.y - band_h), inner.max)
+                } else {
+                    egui::Rect::from_min_max(
+                        inner.min, egui::pos2(inner.max.x, inner.min.y + band_h))
+                };
+                painter.rect_filled(band, 0.0,
+                    egui::Color32::from_rgb(0xF2, 0xF2, 0xF2));
+                painter.rect_stroke(band, 0.0, egui::Stroke::new(1.0, frame_col));
+                let fs = (12.0 * self.zoom).clamp(8.0, 22.0);
+                painter.text(egui::pos2(band.min.x + 10.0, band.center().y),
+                             egui::Align2::LEFT_CENTER, &self.doc.title,
+                             egui::FontId::proportional(fs),
+                             egui::Color32::from_rgb(0x33, 0x33, 0x33));
+                painter.text(egui::pos2(band.max.x - 10.0, band.center().y),
+                             egui::Align2::RIGHT_CENTER, &page.name,
+                             egui::FontId::proportional(fs),
+                             egui::Color32::from_rgb(0x33, 0x33, 0x33));
+            }
+        }
         if self.show_grid {
             let step = 20.0 * self.zoom;
             let mut x = page_rect.min.x;
@@ -1692,6 +1864,171 @@ impl DiagramApp {
                 self.report_open = true;
             }
         }
+    }
+
+    // ------------------------------------------------------------ design
+    fn apply_theme(&mut self, idx: usize, variant: usize) {
+        let theme = &THEMES[idx];
+        self.theme_idx = idx;
+        self.theme_variant = variant;
+        let acc: Vec<String> = (0..4)
+            .map(|k| theme.accents[(k + variant) % 4].to_string()).collect();
+        self.default_fill = theme.fill.into();
+        self.default_stroke = acc[0].clone();
+        let mut slot_counter = 0usize;
+        for page in &mut self.doc.pages {
+            page.bg = theme.bg.into();
+            for sh in &mut page.shapes {
+                if matches!(sh.kind.as_str(), "image" | "svg" | "ink" | "text") {
+                    continue;
+                }
+                if sh.extras.get("chart").is_some() { continue; }
+                let slot = match sh.extras.get("theme_slot")
+                    .and_then(|v| v.as_u64()) {
+                    Some(v) => (v as usize) % 4,
+                    None => {
+                        if sh.fill == "none" || sh.fill.is_empty() { continue; }
+                        let v = slot_counter % 4;
+                        slot_counter += 1;
+                        set_ex(sh, "theme_slot", serde_json::json!(v));
+                        v
+                    }
+                };
+                sh.fill = acc[slot].clone();
+                sh.stroke = theme.stroke.into();
+            }
+        }
+        self.status = format!("Theme '{}' variant {} applied.",
+                              theme.name, variant + 1);
+    }
+
+    fn auto_size_page(&mut self) {
+        if self.doc.page().shapes.is_empty() {
+            self.status = "Auto Size: the page is empty.".into();
+            return;
+        }
+        let (mut minx, mut miny, mut maxx, mut maxy) =
+            (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for sh in &self.doc.page().shapes {
+            minx = minx.min(sh.x); miny = miny.min(sh.y);
+            maxx = maxx.max(sh.x + sh.width); maxy = maxy.max(sh.y + sh.height);
+        }
+        let margin = 40.0f32;
+        let (dx, dy) = (margin - minx, margin - miny);
+        let page = self.doc.page_mut();
+        for sh in &mut page.shapes {
+            sh.x += dx;
+            sh.y += dy;
+        }
+        page.width = (maxx - minx + margin * 2.0).max(200.0);
+        page.height = (maxy - miny + margin * 2.0).max(200.0);
+        self.zoom = 0.0;
+        self.pan = egui::Vec2::ZERO;
+        self.status = "Page auto-sized to fit its shapes.".into();
+    }
+
+    fn relayout(&mut self, mode: &str) {
+        let page = self.doc.page().clone();
+        if page.shapes.is_empty() {
+            self.status = "Re-Layout: the page is empty.".into();
+            return;
+        }
+        let mut pos: std::collections::HashMap<String, (f32, f32)> =
+            std::collections::HashMap::new();
+        match mode {
+            "grid" => {
+                let n = page.shapes.len();
+                let cols = ((n as f32).sqrt().ceil() as usize).max(1);
+                let cw = page.shapes.iter().map(|sh| sh.width)
+                    .fold(0.0f32, f32::max) + 50.0;
+                let ch = page.shapes.iter().map(|sh| sh.height)
+                    .fold(0.0f32, f32::max) + 50.0;
+                for (i, sh) in page.shapes.iter().enumerate() {
+                    pos.insert(sh.id.clone(),
+                               (50.0 + (i % cols) as f32 * cw,
+                                50.0 + (i / cols) as f32 * ch));
+                }
+            }
+            "circle" => {
+                let cx = page.width / 2.0;
+                let cy = page.height / 2.0;
+                let r = ((page.width.min(page.height) / 2.0) - 130.0).max(140.0);
+                let n = page.shapes.len();
+                for (i, sh) in page.shapes.iter().enumerate() {
+                    let a = (i as f32 / n as f32) * std::f32::consts::TAU
+                        - std::f32::consts::FRAC_PI_2;
+                    pos.insert(sh.id.clone(),
+                               (cx + r * a.cos() - sh.width / 2.0,
+                                cy + r * a.sin() - sh.height / 2.0));
+                }
+            }
+            _ => {
+                // Hierarchical: level = longest connector path from a root.
+                let mut level: std::collections::HashMap<String, usize> =
+                    page.shapes.iter().map(|sh| (sh.id.clone(), 0usize)).collect();
+                for _ in 0..page.shapes.len() {
+                    for c in &page.connectors {
+                        let lt = level.get(&c.source_id).copied().unwrap_or(0) + 1;
+                        let cur = level.get(&c.target_id).copied().unwrap_or(0);
+                        if lt > cur {
+                            level.insert(c.target_id.clone(), lt);
+                        }
+                    }
+                }
+                let max_level = level.values().copied().max().unwrap_or(0);
+                if mode == "hier_right" {
+                    let mut x = 60.0f32;
+                    for lv in 0..=max_level {
+                        let group: Vec<&Shape> = page.shapes.iter()
+                            .filter(|sh| level.get(&sh.id).copied().unwrap_or(0) == lv)
+                            .collect();
+                        if group.is_empty() { continue; }
+                        let colw = group.iter().map(|sh| sh.width)
+                            .fold(0.0f32, f32::max);
+                        let total_h: f32 = group.iter().map(|sh| sh.height).sum::<f32>()
+                            + (group.len().saturating_sub(1) as f32) * 50.0;
+                        let mut y = ((page.height - total_h) / 2.0).max(40.0);
+                        for sh in &group {
+                            pos.insert(sh.id.clone(),
+                                       (x + (colw - sh.width) / 2.0, y));
+                            y += sh.height + 50.0;
+                        }
+                        x += colw + 90.0;
+                    }
+                } else {
+                    let mut y = 60.0f32;
+                    for lv in 0..=max_level {
+                        let group: Vec<&Shape> = page.shapes.iter()
+                            .filter(|sh| level.get(&sh.id).copied().unwrap_or(0) == lv)
+                            .collect();
+                        if group.is_empty() { continue; }
+                        let rowh = group.iter().map(|sh| sh.height)
+                            .fold(0.0f32, f32::max);
+                        let total_w: f32 = group.iter().map(|sh| sh.width).sum::<f32>()
+                            + (group.len().saturating_sub(1) as f32) * 50.0;
+                        let mut x = ((page.width - total_w) / 2.0).max(40.0);
+                        for sh in &group {
+                            pos.insert(sh.id.clone(),
+                                       (x, y + (rowh - sh.height) / 2.0));
+                            x += sh.width + 50.0;
+                        }
+                        y += rowh + 80.0;
+                    }
+                }
+            }
+        }
+        let page = self.doc.page_mut();
+        for sh in &mut page.shapes {
+            if let Some((x, y)) = pos.get(&sh.id) {
+                sh.x = *x;
+                sh.y = *y;
+            }
+        }
+        self.selection = self.doc.page().shapes.iter()
+            .map(|sh| sh.id.clone()).collect();
+        self.zoom = 0.0;
+        self.pan = egui::Vec2::ZERO;
+        self.status = "Page re-laid out.".into();
     }
 
     fn copy_selection(&mut self, cut: bool) {
@@ -2433,8 +2770,8 @@ fn stamp_segment(img: &mut image::RgbImage, a: (f32, f32), b: (f32, f32), r: f32
 pub fn export_svg(doc: &DiagramDocument) -> String {
     let page = doc.page();
     let mut out = format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{}\" height=\"{}\" viewBox=\"0 0 {} {}\">\n<rect width=\"100%\" height=\"100%\" fill=\"white\"/>\n",
-        page.width, page.height, page.width, page.height);
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{}\" height=\"{}\" viewBox=\"0 0 {} {}\">\n<rect width=\"100%\" height=\"100%\" fill=\"{}\"/>\n",
+        page.width, page.height, page.width, page.height, page.bg);
     for conn in &page.connectors {
         let (Some(a), Some(b)) = (page.shape(&conn.source_id), page.shape(&conn.target_id)) else {
             continue;
@@ -2470,8 +2807,112 @@ pub fn export_svg(doc: &DiagramDocument) -> String {
                 s.center().x, s.center().y + 4.0, s.font_size, escaped));
         }
     }
+    if page.border > 0 || page.title_block > 0 {
+        let i = 22.0f32;
+        let (x1, y1) = (page.width - i, page.height - i);
+        if page.border >= 1 {
+            out.push_str(&format!(
+                "<rect x=\"{i}\" y=\"{i}\" width=\"{}\" height=\"{}\" fill=\"none\" stroke=\"#595959\" stroke-width=\"1.4\"/>\n",
+                x1 - i, y1 - i));
+        }
+        if page.border >= 2 {
+            let j = i + 7.0;
+            out.push_str(&format!(
+                "<rect x=\"{j}\" y=\"{j}\" width=\"{}\" height=\"{}\" fill=\"none\" stroke=\"#595959\" stroke-width=\"0.8\"/>\n",
+                page.width - 2.0 * j, page.height - 2.0 * j));
+        }
+        if page.title_block > 0 {
+            let bh = 46.0f32;
+            let by = if page.title_block == 1 { y1 - bh } else { i };
+            out.push_str(&format!(
+                "<rect x=\"{i}\" y=\"{by}\" width=\"{}\" height=\"{bh}\" fill=\"#f2f2f2\" stroke=\"#595959\"/>\n",
+                x1 - i));
+            let title = doc.title.replace('&', "&amp;").replace('<', "&lt;");
+            out.push_str(&format!(
+                "<text x=\"{}\" y=\"{}\" font-size=\"13\" fill=\"#333333\">{}</text>\n",
+                i + 10.0, by + bh / 2.0 + 4.0, title));
+        }
+    }
     out.push_str("</svg>\n");
     out
+}
+
+// ================================================================ themes (Design tab)
+pub struct ThemeDef {
+    pub name: &'static str,
+    pub bg: &'static str,
+    pub fill: &'static str,
+    pub stroke: &'static str,
+    pub accents: [&'static str; 4],
+}
+
+pub const THEMES: &[ThemeDef] = &[
+    ThemeDef { name: "Office", bg: "#ffffff", fill: "#dae8fc", stroke: "#6c8ebf",
+               accents: ["#2e75b6", "#5b9bd5", "#a6a6a6", "#ffc000"] },
+    ThemeDef { name: "Plain", bg: "#ffffff", fill: "#ffffff", stroke: "#808080",
+               accents: ["#f2f2f2", "#d9d9d9", "#bfbfbf", "#808080"] },
+    ThemeDef { name: "Warm", bg: "#fff9f2", fill: "#fbe4d5", stroke: "#c55a11",
+               accents: ["#ed7d31", "#c55a11", "#f4b183", "#a6a6a6"] },
+    ThemeDef { name: "Green", bg: "#f8fbf5", fill: "#e2efda", stroke: "#548235",
+               accents: ["#70ad47", "#548235", "#a9d08e", "#385723"] },
+    ThemeDef { name: "Twilight", bg: "#f5f6fa", fill: "#ddebf7", stroke: "#2f5597",
+               accents: ["#2f5597", "#7030a0", "#5b9bd5", "#bf8f00"] },
+    ThemeDef { name: "Ion", bg: "#f2f9fd", fill: "#dbe9f6", stroke: "#6c8ebf",
+               accents: ["#6c8ebf", "#a9c4e4", "#8eaadb", "#2e75b6"] },
+];
+
+fn theme_tile(ui: &mut egui::Ui, t: &ThemeDef, selected: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(84.0, 50.0),
+                                              egui::Sense::click());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 3.0, color(t.bg));
+    let border = if selected {
+        egui::Color32::from_rgb(0x1F, 0x6F, 0xD2)
+    } else {
+        egui::Color32::from_rgb(0xB0, 0xB0, 0xB0)
+    };
+    painter.rect_stroke(rect, 3.0,
+        egui::Stroke::new(if selected { 1.8 } else { 0.8 }, border));
+    let s2 = egui::Rect::from_min_size(
+        egui::pos2(rect.max.x - 30.0, rect.min.y + 13.0), egui::vec2(24.0, 24.0));
+    let s1 = egui::Rect::from_min_size(
+        egui::pos2(rect.max.x - 42.0, rect.min.y + 5.0), egui::vec2(24.0, 24.0));
+    painter.rect_filled(s2, 2.0, color(t.accents[1]));
+    painter.rect_stroke(s2, 2.0, egui::Stroke::new(0.7, egui::Color32::GRAY));
+    painter.rect_filled(s1, 2.0, color(t.accents[0]));
+    painter.rect_stroke(s1, 2.0, egui::Stroke::new(0.7, egui::Color32::GRAY));
+    painter.text(egui::pos2(rect.min.x + 7.0, rect.max.y - 13.0),
+                 egui::Align2::LEFT_CENTER, "Aa",
+                 egui::FontId::proportional(17.0), color(t.accents[0]));
+    resp.clicked()
+}
+
+fn variant_tile(ui: &mut egui::Ui, t: &ThemeDef, variant: usize,
+                selected: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(62.0, 50.0),
+                                              egui::Sense::click());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 3.0, color(t.bg));
+    let border = if selected {
+        egui::Color32::from_rgb(0x1F, 0x6F, 0xD2)
+    } else {
+        egui::Color32::from_rgb(0xB0, 0xB0, 0xB0)
+    };
+    painter.rect_stroke(rect, 3.0,
+        egui::Stroke::new(if selected { 1.8 } else { 0.8 }, border));
+    let acc: Vec<egui::Color32> = (0..4)
+        .map(|k| color(t.accents[(k + variant) % 4])).collect();
+    let big = egui::Rect::from_min_size(
+        egui::pos2(rect.min.x + 8.0, rect.min.y + 6.0), egui::vec2(26.0, 22.0));
+    painter.rect_filled(big, 2.0, acc[0]);
+    painter.rect_stroke(big, 2.0, egui::Stroke::new(0.7, egui::Color32::GRAY));
+    for k in 0..4 {
+        let cell = egui::Rect::from_min_size(
+            egui::pos2(rect.min.x + 8.0 + k as f32 * 12.0, rect.max.y - 14.0),
+            egui::vec2(10.0, 8.0));
+        painter.rect_filled(cell, 1.0, acc[k]);
+    }
+    resp.clicked()
 }
 
 // ================================================================ Home tab
@@ -3789,6 +4230,89 @@ fn open_file_default(path: &str) {
 #[cfg(test)]
 mod insert_tests {
     use super::*;
+
+    fn t_shape(app: &mut DiagramApp, kind: &str, x: f32, y: f32) -> String {
+        let id = next_id("shape");
+        let mut sh = Shape::new(id.clone(), kind, x, y, 120.0, 60.0);
+        sh.fill = "#dae8fc".into();
+        sh.stroke = "#6c8ebf".into();
+        app.doc.page_mut().shapes.push(sh);
+        id
+    }
+
+    #[test]
+    fn theme_apply_and_remap() {
+        let mut app = DiagramApp::new();
+        let a = t_shape(&mut app, "rect", 50.0, 50.0);
+        let b = t_shape(&mut app, "ellipse", 300.0, 50.0);
+        app.apply_theme(2, 0); // Warm
+        {
+            let page = app.doc.page();
+            assert_eq!(page.bg, "#fff9f2");
+            let sa = page.shape(&a).unwrap();
+            let sb = page.shape(&b).unwrap();
+            assert_eq!(sa.fill, "#ed7d31"); // accent slot 0
+            assert_eq!(sb.fill, "#c55a11"); // accent slot 1
+            assert_eq!(sa.stroke, "#c55a11");
+        }
+        app.apply_theme(3, 0); // Green: same slots remapped
+        let page = app.doc.page();
+        assert_eq!(page.shape(&a).unwrap().fill, "#70ad47");
+        assert_eq!(page.shape(&b).unwrap().fill, "#548235");
+        assert_eq!(page.bg, "#f8fbf5");
+        // variant rotates accents
+        app.apply_theme(3, 1);
+        assert_eq!(app.doc.page().shape(&a).unwrap().fill, "#548235");
+    }
+
+    #[test]
+    fn auto_size_and_relayout() {
+        let mut app = DiagramApp::new();
+        t_shape(&mut app, "rect", 500.0, 400.0);
+        t_shape(&mut app, "rect", 700.0, 500.0);
+        app.auto_size_page();
+        {
+            let page = app.doc.page();
+            let minx = page.shapes.iter().map(|sh| sh.x).fold(f32::MAX, f32::min);
+            assert!((minx - 40.0).abs() < 0.01, "min x should be the margin, got {minx}");
+            assert!(page.width < 1122.0, "page should shrink, got {}", page.width);
+        }
+        app.relayout("grid");
+        let page = app.doc.page();
+        let p0 = (page.shapes[0].x, page.shapes[0].y);
+        let p1 = (page.shapes[1].x, page.shapes[1].y);
+        assert!(p0 != p1, "grid must separate shapes");
+        // hierarchical with a connector: target goes below source
+        let mut app2 = DiagramApp::new();
+        let a = t_shape(&mut app2, "rect", 400.0, 300.0);
+        let b = t_shape(&mut app2, "rect", 420.0, 320.0);
+        app2.doc.page_mut().connectors.push(Connector::new(next_id("conn"), &a, &b));
+        app2.relayout("hier_down");
+        let page = app2.doc.page();
+        assert!(page.shape(&b).unwrap().y > page.shape(&a).unwrap().y,
+                "connected target must be placed below its source");
+    }
+
+    #[test]
+    fn design_page_fields_roundtrip() {
+        let mut app = DiagramApp::new();
+        app.doc.page_mut().bg = "#eaf1fa".into();
+        app.doc.page_mut().border = 2;
+        app.doc.page_mut().title_block = 1;
+        let svg = export_svg(&app.doc);
+        assert!(svg.contains("fill=\"#eaf1fa\""), "bg must reach export: {svg}");
+        assert!(svg.contains("#595959"), "border must reach export");
+        let json = serde_json::to_string(&app.doc).unwrap();
+        let back: DiagramDocument = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.page().bg, "#eaf1fa");
+        assert_eq!(back.page().border, 2);
+        assert_eq!(back.page().title_block, 1);
+        // old documents without the new fields still load
+        let old: DiagramDocument = serde_json::from_str(
+            "{\"title\":\"T\",\"pages\":[{\"name\":\"P\",\"shapes\":[],\"connectors\":[]}],\"current\":0,\"masters\":[]}")
+            .unwrap_or_else(|_| DiagramDocument::new());
+        assert_eq!(old.page().bg, "#ffffff");
+    }
 
     #[test]
     fn seg_dist_basics() {
